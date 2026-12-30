@@ -12,6 +12,11 @@ public:
     void drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
                           float sliderPos, float rotaryStartAngle, float rotaryEndAngle,
                           juce::Slider& slider) override;
+    void drawButtonBackground(juce::Graphics&, juce::Button&, const juce::Colour&, bool over, bool down) override;
+    void drawComboBox(juce::Graphics&, int w, int h, bool down, int bx, int by, int bw, int bh, juce::ComboBox&) override;
+    void positionComboBoxText(juce::ComboBox&, juce::Label&) override;
+    void drawPopupMenuBackground(juce::Graphics&, int w, int h) override;
+    juce::Font getTextButtonFont(juce::TextButton&, int) override { return juce::FontOptions(12.0f, juce::Font::bold); }
 };
 
 class LoboEQ4AudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -113,8 +118,8 @@ private:
     juce::TextButton soloBandBtn { "S" }, deleteBandBtn { "X" };
     juce::TextButton dynToggleBtn { "Dyn" };
     juce::TextButton splitBandBtn { "Split" };
-    juce::TextButton prevBandBtn { "<" }, nextBandBtn { ">" }, specBandBtn { "Spectral" };
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> specAtt;
+    juce::TextButton prevBandBtn { "<" }, nextBandBtn { ">" }, specBandBtn { "Spectral" }, duckBtn { "Duck" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> specAtt, duckAtt;
     bool sizeReady = false;
     void stepBand(int direction);
     float scaleY(float db, float floorDb) const { return juce::jmap(db, floorDb, 0.0f, float(getHeight() - 38), 70.0f); }

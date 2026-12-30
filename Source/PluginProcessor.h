@@ -45,8 +45,8 @@ public:
     static constexpr int linFirLen   = linHalfFir * 2 + 1;
     static constexpr int specFftOrder = 11;
     static constexpr int specFftSize  = 1 << specFftOrder;
-    static constexpr int specHopSize  = specFftSize / 4;
-    static constexpr int numSpecSlices = 96;
+    static constexpr int specHopSize  = specFftSize / 8;
+    static constexpr int numSpecSlices = 192;
     static constexpr int specBins = specFftSize / 2 + 1;
 
     static int slopeIndexToStages(int idx);
@@ -94,6 +94,15 @@ public:
     std::array<juce::dsp::ProcessorDuplicator<juce::dsp::IIR::Filter<float>,
         juce::dsp::IIR::Coefficients<float>>, 2> soloFilters;
     void processSolo(juce::dsp::ProcessContextReplacing<float>& ctx);
+    static constexpr int ringSize = 1 << 15; // > latencia maxima
+    std::array<std::array<float, ringSize>, 2> dryRing {};
+    std::array<float, ringSize> duckRing {};
+    int ringPos = 0;
+    float soloMix = 0.0f, duckSmDb = 0.0f;
+    int lastSoloBand = 0;
+    std::array<float, numBands> duckEnv {};
+    std::array<int, numBands> duckHold {};
+    juce::AudioBuffer<float> soloBuffer;
     static constexpr int lookSize = 4096;
     std::array<std::array<float, lookSize>, 2> lookBuf {};
     int lookPos = 0, lookLen = 0;
@@ -146,6 +155,7 @@ private:
         std::atomic<float>* slope = nullptr;
         std::atomic<float>* placement = nullptr;
         std::atomic<float>* spec = nullptr;
+        std::atomic<float>* duck = nullptr;
     };
     std::array<BandParamPtrs, numBands> bp {};
     std::atomic<float>* pGlobalBypass = nullptr;

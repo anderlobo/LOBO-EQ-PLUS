@@ -5,30 +5,79 @@ void LoboLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int widt
                                        float sliderPos, float rotaryStartAngle, float rotaryEndAngle,
                                        juce::Slider& slider)
 {
-    auto bounds = juce::Rectangle<float>(float(x), float(y), float(width), float(height)).reduced(4.0f);
-    auto radius = juce::jmin(bounds.getWidth(), bounds.getHeight()) * 0.5f;
-    auto centre = bounds.getCentre();
-    auto angle = rotaryStartAngle + sliderPos * (rotaryEndAngle - rotaryStartAngle);
+    auto bounds = juce::Rectangle<float>(float(x), float(y), float(width), float(height)).reduced(3.0f);
+    const float radius = juce::jmin(bounds.getWidth(), bounds.getHeight()) * 0.5f;
+    const auto c = bounds.getCentre();
+    const float angle = rotaryStartAngle + sliderPos * (rotaryEndAngle - rotaryStartAngle);
+    const auto accent = slider.findColour(juce::Slider::rotarySliderFillColourId).withMultipliedAlpha(slider.isEnabled() ? 1.0f : 0.3f);
+    const float body = radius - 5.0f;
 
-    g.setColour(juce::Colour(0xff181920));
-    g.fillEllipse(centre.x - radius, centre.y - radius, radius * 2.0f, radius * 2.0f);
+    juce::DropShadow(juce::Colours::black.withAlpha(0.6f), 8, { 0, 3 })
+        .drawForRectangle(g, juce::Rectangle<float>(c.x - body * 0.7f, c.y - body * 0.7f, body * 1.4f, body * 1.4f).toNearestInt());
+    g.setGradientFill(juce::ColourGradient(juce::Colour(0xff3b3f4c), c.x, c.y - body, juce::Colour(0xff15161c), c.x, c.y + body, false));
+    g.fillEllipse(c.x - body, c.y - body, body * 2.0f, body * 2.0f);
+    g.setColour(juce::Colours::white.withAlpha(0.10f));
+    g.drawEllipse(c.x - body + 0.5f, c.y - body + 0.5f, body * 2.0f - 1.0f, body * 2.0f - 1.0f, 1.0f);
 
-    juce::Path bgArc;
-    bgArc.addCentredArc(centre.x, centre.y, radius, radius, 0.0f, rotaryStartAngle, rotaryEndAngle, true);
-    g.setColour(juce::Colour(0xff2a2d38));
-    g.strokePath(bgArc, juce::PathStrokeType(2.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    const float arcR = radius - 1.5f;
+    juce::Path back;
+    back.addCentredArc(c.x, c.y, arcR, arcR, 0.0f, rotaryStartAngle, rotaryEndAngle, true);
+    g.setColour(juce::Colour(0xff0c0d11));
+    g.strokePath(back, juce::PathStrokeType(3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-    juce::Path valArc;
-    float startA = (slider.getMinimum() < 0.0) ? (rotaryStartAngle + rotaryEndAngle) * 0.5f : rotaryStartAngle;
-    if (std::abs(angle - startA) > 0.01f)
-        valArc.addCentredArc(centre.x, centre.y, radius, radius, 0.0f, juce::jmin(startA, angle), juce::jmax(startA, angle), true);
-    g.setColour(slider.findColour(juce::Slider::rotarySliderFillColourId));
-    g.strokePath(valArc, juce::PathStrokeType(2.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    const float from = slider.getMinimum() < 0.0 ? (rotaryStartAngle + rotaryEndAngle) * 0.5f : rotaryStartAngle;
+    if (std::abs(angle - from) > 0.01f)
+    {
+        juce::Path val;
+        val.addCentredArc(c.x, c.y, arcR, arcR, 0.0f, juce::jmin(from, angle), juce::jmax(from, angle), true);
+        g.setColour(accent.withMultipliedAlpha(0.22f));
+        g.strokePath(val, juce::PathStrokeType(7.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour(accent);
+        g.strokePath(val, juce::PathStrokeType(3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+    const juce::Point<float> dir(std::sin(angle), -std::cos(angle));
+    g.setColour(juce::Colours::white.withAlpha(0.92f));
+    g.drawLine({ c + dir * (body * 0.45f), c + dir * (body * 0.86f) }, 2.2f);
+}
 
-    juce::Path ptr;
-    ptr.addRoundedRectangle(-1.2f, -radius + 2.0f, 2.4f, radius * 0.45f, 1.0f);
-    g.setColour(juce::Colours::white.withAlpha(0.9f));
-    g.fillPath(ptr, juce::AffineTransform::rotation(angle).translated(centre.x, centre.y));
+void LoboLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& b, const juce::Colour& colour, bool over, bool down)
+{
+    auto r = b.getLocalBounds().toFloat().reduced(0.5f);
+    auto fill = b.getToggleState() ? b.findColour(juce::TextButton::buttonOnColourId) : colour;
+    fill = fill.brighter(down ? 0.25f : (over ? 0.12f : 0.0f));
+    g.setGradientFill(juce::ColourGradient(fill.brighter(0.06f), 0, r.getY(), fill.darker(0.12f), 0, r.getBottom(), false));
+    g.fillRoundedRectangle(r, 5.0f);
+    g.setColour(juce::Colours::white.withAlpha(over ? 0.16f : 0.07f));
+    g.drawRoundedRectangle(r, 5.0f, 1.0f);
+}
+
+void LoboLookAndFeel::drawComboBox(juce::Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox& box)
+{
+    auto r = juce::Rectangle<float>(0, 0, float(w), float(h)).reduced(0.5f);
+    g.setColour(juce::Colour(0xff232630).brighter(box.isMouseOver(true) ? 0.12f : 0.0f));
+    g.fillRoundedRectangle(r, 5.0f);
+    g.setColour(juce::Colours::white.withAlpha(0.07f));
+    g.drawRoundedRectangle(r, 5.0f, 1.0f);
+    const float cx = float(w) - 11.0f, cy = float(h) * 0.5f;
+    juce::Path a;
+    a.startNewSubPath(cx - 3.5f, cy - 1.5f);
+    a.lineTo(cx, cy + 2.0f);
+    a.lineTo(cx + 3.5f, cy - 1.5f);
+    g.setColour(juce::Colours::white.withAlpha(0.55f));
+    g.strokePath(a, juce::PathStrokeType(1.3f));
+}
+
+void LoboLookAndFeel::positionComboBoxText(juce::ComboBox& box, juce::Label& label)
+{
+    label.setBounds(2, 0, box.getWidth() - 20, box.getHeight());
+    label.setFont(juce::FontOptions(12.5f));
+}
+
+void LoboLookAndFeel::drawPopupMenuBackground(juce::Graphics& g, int w, int h)
+{
+    g.fillAll(juce::Colour(0xff1b1d25));
+    g.setColour(juce::Colours::white.withAlpha(0.10f));
+    g.drawRect(0, 0, w, h);
 }
 
 LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& p)
@@ -244,6 +293,7 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
         if (auto* p = audioProcessor.apvts.getParameter(prefix + "gain"))      p->setValueNotifyingHost(p->convertTo0to1(0.0f));
         if (auto* p = audioProcessor.apvts.getParameter(prefix + "q"))         p->setValueNotifyingHost(p->convertTo0to1(1.0f));
         if (auto* p = audioProcessor.apvts.getParameter(prefix + "spec"))      p->setValueNotifyingHost(0.0f);
+        if (auto* p = audioProcessor.apvts.getParameter(prefix + "duck"))      p->setValueNotifyingHost(0.0f);
         if (auto* p = audioProcessor.apvts.getParameter(prefix + "dyn"))       p->setValueNotifyingHost(p->convertTo0to1(0.0f));
         if (auto* p = audioProcessor.apvts.getParameter(prefix + "atk"))       p->setValueNotifyingHost(p->convertTo0to1(5.0f));
         if (auto* p = audioProcessor.apvts.getParameter(prefix + "rel"))       p->setValueNotifyingHost(p->convertTo0to1(80.0f));
@@ -281,7 +331,7 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
             auto dstP = "band" + juce::String(b) + "_";
             if (audioProcessor.apvts.getRawParameterValue(dstP + "created")->load() < 0.5f)
             {
-                for (auto* key : { "freq", "gain", "q", "type", "slope", "dyn", "atk", "rel", "density", "spec", "sc" })
+                for (auto* key : { "freq", "gain", "q", "type", "slope", "dyn", "atk", "rel", "density", "spec", "sc", "duck" })
                     if (auto* dp = audioProcessor.apvts.getParameter(dstP + key))
                         dp->setValueNotifyingHost(audioProcessor.apvts.getParameter(srcP + key)->getValue());
                 if (auto* dp = audioProcessor.apvts.getParameter(dstP + "placement")) dp->setValueNotifyingHost(dp->convertTo0to1(2.0f));
@@ -340,6 +390,17 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
     specBandBtn.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xffa855f7));
     addChildComponent(specBandBtn);
 
+    styleBtn(duckBtn);
+    duckBtn.setClickingTogglesState(true);
+    duckBtn.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff38bdf8));
+    duckBtn.setTooltip("Con SC: baja todo el volumen para que no pase el primer golpe");
+    duckBtn.onClick = [this]
+    {
+        if (duckBtn.getToggleState() && !scBandButton.getToggleState())
+            scBandButton.setToggleState(true, juce::sendNotificationSync);
+    };
+    addChildComponent(duckBtn);
+
     selectBand(0);
     setBandPanelVisible(false);
     setSize(savedW, savedH);
@@ -374,6 +435,7 @@ void LoboEQ4AudioProcessorEditor::setBandPanelVisible(bool visible)
     prevBandBtn.setVisible(visible);
     nextBandBtn.setVisible(visible);
     specBandBtn.setVisible(visible && showDynSection);
+    duckBtn.setVisible(visible && showDynSection);
     scBandButton.setVisible(visible && showDynSection);
 }
 
@@ -401,7 +463,7 @@ void LoboEQ4AudioProcessorEditor::selectBand(int band)
     freqAtt.reset(); gainAtt.reset(); qAtt.reset();
     dynAtt.reset(); atkAtt.reset(); relAtt.reset(); densityAtt.reset();
     typeAtt.reset(); slopeAtt.reset(); placementAtt.reset();
-    bypassAtt.reset(); scBandAtt.reset(); specAtt.reset();
+    bypassAtt.reset(); scBandAtt.reset(); specAtt.reset(); duckAtt.reset();
 
     freqAtt      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(audioProcessor.apvts, prefix + "freq", freqSlider);
     gainAtt      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(audioProcessor.apvts, prefix + "gain", gainSlider);
@@ -417,6 +479,7 @@ void LoboEQ4AudioProcessorEditor::selectBand(int band)
     scBandAtt    = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(audioProcessor.apvts, prefix + "sc", scBandButton);
 
     specAtt      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(audioProcessor.apvts, prefix + "spec", specBandBtn);
+    duckAtt      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(audioProcessor.apvts, prefix + "duck", duckBtn);
     for (auto* s : { &freqSlider, &gainSlider, &qSlider })
         s->setColour(juce::Slider::rotarySliderFillColourId, bandColours[size_t(selectedBand)]);
 
@@ -685,13 +748,21 @@ void LoboEQ4AudioProcessorEditor::drawGrid(juce::Graphics& g, juce::Rectangle<fl
     const std::array<float, 11> freqs { 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000 };
     const char* labels[11] = { "10", "20", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "20k" };
 
+    // lineas menores de cada decada, muy tenues
+    g.setColour(juce::Colours::white.withAlpha(0.022f));
+    for (float decade : { 10.0f, 100.0f, 1000.0f, 10000.0f })
+        for (int m = 2; m <= 9; ++m)
+            if (const float f = decade * float(m); f < 20000.0f)
+                g.fillRect(freqToX(f, area), area.getY(), 1.0f, area.getHeight() - 22.0f);
+
     for (size_t i = 0; i < freqs.size(); ++i)
     {
         float x = freqToX(freqs[i], area);
-        g.setColour(juce::Colours::white.withAlpha(0.05f));
-        g.drawVerticalLine(int(x), area.getY(), area.getBottom() - 22.0f);
-        g.setColour(juce::Colour(0xff9ca3af).withAlpha(0.75f));
-        g.setFont(juce::FontOptions(10.5f));
+        g.setGradientFill(juce::ColourGradient(juce::Colours::white.withAlpha(0.015f), x, area.getY(),
+                                               juce::Colours::white.withAlpha(0.085f), x, area.getBottom(), false));
+        g.fillRect(x, area.getY(), 1.0f, area.getHeight() - 22.0f);
+        g.setColour(juce::Colour(0xffb6bcc8).withAlpha(0.8f));
+        g.setFont(juce::FontOptions(11.0f));
         g.drawText(labels[i], int(x - 16), int(area.getBottom() - 18), 32, 14, juce::Justification::centred);
     }
 
@@ -700,7 +771,7 @@ void LoboEQ4AudioProcessorEditor::drawGrid(juce::Graphics& g, juce::Rectangle<fl
     {
         float y = dbToY(float(db), area);
         g.setColour(db == 0 ? juce::Colour(0xffeab308).withAlpha(0.95f) : juce::Colours::white.withAlpha(0.05f));
-        g.fillRect(area.getX(), y - (db == 0 ? 1.0f : 0.0f), area.getWidth(), db == 0 ? 2.0f : 1.0f);
+        g.fillRect(area.getX(), y - (db == 0 ? 0.75f : 0.0f), area.getWidth(), db == 0 ? 1.5f : 1.0f);
         if (db != 0)
         {
             g.setColour(juce::Colour(0xffd97706).withAlpha(0.8f));
@@ -794,7 +865,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
     // las curvas salen de la pantalla en lugar de quedarse pegadas abajo
     auto curveY = [&](float db) { return juce::jmap(db, -1.3f * viewRangeDb, viewRangeDb, area.getBottom() - 28.0f, area.getY() + 24.0f); };
     double sr = audioProcessor.getCurrentSampleRate();
-    int numPts = int(area.getWidth() / 3.0f) + 2;
+    int numPts = int(area.getWidth()) + 2;
     std::vector<float> totalDb(size_t(numPts), 0.0f);
     float zeroY = dbToY(0.0f, area);
     bool anyActive = false;
@@ -819,19 +890,35 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         int numStages  = (type == 7) ? 2 : LoboEQ4AudioProcessor::slopeIndexToStages(slopeIdx);
 
         float dynOffset = bypassed ? 0.0f : audioProcessor.currentDynOffsetDb[b].load();
-        float totalBandGain = juce::jlimit(-30.0f, 30.0f, gain + dynOffset);
+        const bool isDuck = audioProcessor.apvts.getRawParameterValue(prefix + "duck")->load() > 0.5f
+                            && audioProcessor.apvts.getRawParameterValue(prefix + "sc")->load() > 0.5f;
+        float totalBandGain = juce::jlimit(-30.0f, 30.0f, gain + (isDuck ? 0.0f : dynOffset));
 
-        auto response = [&](float f, float gDb)
+        using Stages = std::array<std::array<float, 6>, LoboEQ4AudioProcessor::maxStagesPerBand>;
+        auto build = [&](float gDb)
         {
-            double mag = 1.0;
-            juce::dsp::IIR::Coefficients<float> c;
+            Stages st {};
             for (int s = 0; s < numStages; ++s)
-            {
-                c = LoboEQ4AudioProcessor::makeStage(type, slopeIdx, s, sr, safeFreq, q, gDb);
-                mag *= c.getMagnitudeForFrequency(f, sr);
-            }
-            return juce::Decibels::gainToDecibels(float(mag), -200.0f);
+                st[size_t(s)] = LoboEQ4AudioProcessor::makeStage(type, slopeIdx, s, sr, safeFreq, q, gDb);
+            return st;
         };
+        auto magnitude = [&](const Stages& st, float f)
+        {
+            const double w = juce::MathConstants<double>::twoPi * f / sr;
+            const double c1 = std::cos(w), s1 = std::sin(w), c2 = 2.0 * c1 * c1 - 1.0, s2 = 2.0 * s1 * c1;
+            double num = 1.0, den = 1.0;
+            for (int n = 0; n < numStages; ++n)
+            {
+                const auto& k = st[size_t(n)];
+                const double nr = k[0] + k[1] * c1 + k[2] * c2, ni = k[1] * s1 + k[2] * s2;
+                const double dr = k[3] + k[4] * c1 + k[5] * c2, di = k[4] * s1 + k[5] * s2;
+                num *= nr * nr + ni * ni;
+                den *= dr * dr + di * di;
+            }
+            return float(10.0 * std::log10(juce::jmax(1.0e-20, num / den)));
+        };
+        const auto staticStages = build(gain), dynStages = build(totalBandGain);
+        auto response = [&](float f, float) { return magnitude(staticStages, f); };
 
         juce::Colour placeCol = (place == 1) ? juce::Colour(0xffeab308) : (place == 2) ? juce::Colour(0xff38bdf8)
                               : (place == 3) ? juce::Colour(0xff22c55e) : (place == 4) ? juce::Colour(0xfff43f5e) : bandColours[size_t(b)];
@@ -840,10 +927,10 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         juce::Path curve, fillPath, dynFillPath;
         for (int idx = 0; idx < numPts; ++idx)
         {
-            float px = float(idx * 3);
+            float px = float(idx);
             float f = xToFreq(area.getX() + px, area);
             float dbS = response(f, gain);
-            float dbD = response(f, totalBandGain);
+            float dbD = magnitude(dynStages, f);
             if (!bypassed) totalDb[size_t(idx)] += dbD;
 
             float x = area.getX() + px;
@@ -856,8 +943,18 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         fillPath.lineTo(area.getRight(), zeroY);
         fillPath.lineTo(area.getX(), zeroY);
         fillPath.closeSubPath();
-        g.setColour(col.withAlpha((bypassed || dimmedBySolo) ? 0.03f : (b == hoverBand ? 0.34f : 0.14f)));
-        g.fillPath(fillPath);
+        {
+            const float a = (bypassed || dimmedBySolo) ? 0.03f : (b == hoverBand ? 0.40f : (b == selectedBand && showBandPanel ? 0.28f : 0.17f));
+            const float peakY = curveY(gain);
+            const float farY = std::abs(peakY - zeroY) < 30.0f ? area.getBottom() : peakY;
+            g.setGradientFill(juce::ColourGradient(col.withAlpha(a * 0.25f), 0, zeroY, col.withAlpha(a), 0, farY, false));
+            g.fillPath(fillPath);
+            if (!bypassed && !dimmedBySolo)
+            {
+                g.setColour(col.withAlpha(b == hoverBand ? 0.9f : 0.38f));
+                g.strokePath(curve, juce::PathStrokeType(1.1f));
+            }
+        }
 
         if (soloIdx == b)
         {
@@ -865,7 +962,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
             auto soloCoeff = juce::dsp::IIR::Coefficients<float>::makeBandPass(sr, safeFreq, juce::jmax(0.5f, q));
             for (int idx = 0; idx < numPts; ++idx)
             {
-                float px = float(idx * 3);
+                float px = float(idx);
                 float f = xToFreq(area.getX() + px, area);
                 float dbSolo = juce::Decibels::gainToDecibels(float(soloCoeff->getMagnitudeForFrequency(f, sr)), -200.0f);
                 float ySolo = curveY(dbSolo);
@@ -925,15 +1022,22 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         bool isZeroNode = (type == 3 || type == 4 || type == 5 || type == 6 || type == 8);
         float bx = freqToX(freq, area);
         float by = isZeroNode ? zeroY : dbToY(gain, area);
-        g.setColour(col.withAlpha(bypassed ? 0.15f : 0.35f));
-        g.fillEllipse(bx - 10, by - 10, 20, 20);
-        g.setColour(col.withAlpha(bypassed ? 0.45f : 1.0f));
-        g.fillEllipse(bx - 5, by - 5, 10, 10);
         bool isMulti = std::find(multiSelectedBands.begin(), multiSelectedBands.end(), b) != multiSelectedBands.end();
-        if ((b == selectedBand && showBandPanel) || isMulti)
         {
-            g.setColour(juce::Colours::white);
-            g.drawEllipse(bx - 7, by - 7, 14, 14, 1.5f);
+            const bool active = (b == selectedBand && showBandPanel) || isMulti;
+            const float r = active || b == hoverBand ? 10.0f : 8.5f;
+            const auto node = col.withMultipliedSaturation(0.9f).withMultipliedAlpha(bypassed ? 0.45f : 1.0f);
+            g.setColour(node.withMultipliedAlpha(active || b == hoverBand ? 0.30f : 0.14f));
+            g.fillEllipse(bx - r - 5.0f, by - r - 5.0f, (r + 5.0f) * 2.0f, (r + 5.0f) * 2.0f);
+            g.setColour(juce::Colours::black.withAlpha(0.45f));
+            g.fillEllipse(bx - r, by - r + 1.5f, r * 2.0f, r * 2.0f);
+            g.setGradientFill(juce::ColourGradient(node.brighter(0.45f), bx, by - r, node.darker(0.25f), bx, by + r, false));
+            g.fillEllipse(bx - r, by - r, r * 2.0f, r * 2.0f);
+            g.setColour(active ? juce::Colours::white : juce::Colour(0xff121014));
+            g.drawEllipse(bx - r, by - r, r * 2.0f, r * 2.0f, active ? 2.0f : 1.0f);
+            g.setColour(juce::Colour(0xff121014));
+            g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
+            g.drawText(juce::String(b + 1), int(bx - r), int(by - r), int(r * 2.0f), int(r * 2.0f), juce::Justification::centred);
         }
         if (place > 0)
         {
@@ -951,13 +1055,18 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         juce::Path masterCurve;
         for (int idx = 0; idx < numPts; ++idx)
         {
-            float px = float(idx * 3);
+            float px = float(idx);
             float y = curveY(totalDb[size_t(idx)]);
             if (idx == 0) masterCurve.startNewSubPath(area.getX() + px, y);
             else          masterCurve.lineTo(area.getX() + px, y);
         }
-        g.setColour(juce::Colour(0xfffacc15));
-        g.strokePath(masterCurve, juce::PathStrokeType(2.2f));
+        const juce::PathStrokeType::JointStyle j = juce::PathStrokeType::curved;
+        g.setColour(juce::Colour(0x18facc15));
+        g.strokePath(masterCurve, juce::PathStrokeType(9.0f, j));
+        g.setColour(juce::Colour(0x38facc15));
+        g.strokePath(masterCurve, juce::PathStrokeType(4.5f, j));
+        g.setColour(juce::Colour(0xfffdd835));
+        g.strokePath(masterCurve, juce::PathStrokeType(2.0f, j));
     }
 
     drawNodeMiniPill(g, area);
@@ -1101,6 +1210,9 @@ void LoboEQ4AudioProcessorEditor::paint(juce::Graphics& g)
     juce::ColourGradient bg(juce::Colour(0xff1a171c), 0, 0, juce::Colour(0xff121014), 0, float(getHeight()), false);
     g.setGradientFill(bg);
     g.fillAll();
+    g.setGradientFill(juce::ColourGradient(juce::Colour(0x14a78bfa), float(getWidth()) * 0.5f, float(getHeight()) * 0.45f,
+                                           juce::Colours::transparentBlack, float(getWidth()) * 0.5f, float(getHeight()) * 1.15f, true));
+    g.fillAll();
 
     g.setColour(juce::Colour(0xff1e1a20));
     g.fillRect(0, 0, getWidth(), 44);
@@ -1170,7 +1282,8 @@ void LoboEQ4AudioProcessorEditor::paint(juce::Graphics& g)
         const float px = float(lastPanelOrigin.x), py = float(lastPanelOrigin.y);
         bandPanelPillRect = { px, py, pw, 118.0f };
         const auto col = bandColours[size_t(selectedBand)];
-        g.setColour(juce::Colour(0xf016181f));
+        juce::DropShadow(juce::Colours::black.withAlpha(0.55f), 18, { 0, 4 }).drawForRectangle(g, bandPanelPillRect.toNearestInt());
+        g.setGradientFill(juce::ColourGradient(juce::Colour(0xf5262833), 0, py, juce::Colour(0xf5131419), 0, py + 118.0f, false));
         g.fillRoundedRectangle(bandPanelPillRect, 12.0f);
         g.setColour(col.withAlpha(0.55f));
         g.drawRoundedRectangle(bandPanelPillRect, 12.0f, 1.2f);
@@ -1257,10 +1370,11 @@ void LoboEQ4AudioProcessorEditor::resized()
         place(atkSlider, 426, 30, 60, 70);
         place(relSlider, 486, 30, 60, 70);
         place(densitySlider, 546, 30, 64, 70);
-        place(specBandBtn, 616, 30, 74, 18);
-        place(scBandButton, 620, 51, 66, 18);
-        place(dynToggleBtn, 616, 72, 74, 18);
-        place(splitBandBtn, 616, 93, 74, 18);
+        place(specBandBtn, 616, 27, 74, 17);
+        place(scBandButton, 616, 46, 74, 17);
+        place(duckBtn, 616, 65, 74, 17);
+        place(dynToggleBtn, 616, 84, 35, 17);
+        place(splitBandBtn, 653, 84, 37, 17);
         densitySlider.setEnabled(specBandBtn.getToggleState());
     }
     else

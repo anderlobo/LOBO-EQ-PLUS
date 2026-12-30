@@ -30,6 +30,7 @@ LoboEQ4AudioProcessor::LoboEQ4AudioProcessor()
         bp[size_t(i)].slope     = apvts.getRawParameterValue(p + "slope");
         bp[size_t(i)].placement = apvts.getRawParameterValue(p + "placement");
         bp[size_t(i)].spec      = apvts.getRawParameterValue(p + "spec");
+        bp[size_t(i)].duck      = apvts.getRawParameterValue(p + "duck");
     }
 }
 
@@ -146,6 +147,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout LoboEQ4AudioProcessor::creat
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "rel", "B" + juce::String(i + 1) + " Rel",
             juce::NormalisableRange<float>(5.0f, 1000.0f, 1.0f, 0.4f), 80.0f));
+        layout.add(std::make_unique<juce::AudioParameterBool>(p + "duck", "B" + juce::String(i + 1) + " Duck", false));
         layout.add(std::make_unique<juce::AudioParameterBool>(p + "spec", "B" + juce::String(i + 1) + " Spectral", false));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "density", "B" + juce::String(i + 1) + " Density",
@@ -196,6 +198,13 @@ void LoboEQ4AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock
     autoGainEnv = 1.0f;
     linBufPos = 0;
     for (auto& r : specInRing) r.fill(0.0f);
+    for (auto& r : dryRing) r.fill(0.0f);
+    duckRing.fill(0.0f);
+    ringPos = 0;
+    soloMix = duckSmDb = 0.0f;
+    duckEnv.fill(0.0f);
+    duckHold.fill(0);
+    soloBuffer.setSize(2, 512);
     for (auto& f : soloFilters) f.prepare(spec);
     dynSm.fill(0.0f);
     holdLeft.fill(0);
@@ -333,7 +342,8 @@ void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBu
         const auto& detSrc = usingExternalSC ? *scBus : mainBus;
 
         float dynOffset = 0.0f;
-        bool isSpectralMode = B.spec->load() > 0.5f && type <= 2;
+        const bool ducking = usingExternalSC && B.duck->load() > 0.5f;
+        bool isSpectralMode = ducking || (B.spec->load() > 0.5f && type <= 2);
         juce::ignoreUnused(density);
         if (std::abs(dynRange) > 0.05f && !isSpectralMode)
         {
@@ -411,7 +421,8 @@ void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBu
 void LoboEQ4AudioProcessor::processSolo(juce::dsp::ProcessContextReplacing<float>& ctx)
 {
     using AC = juce::dsp::IIR::ArrayCoefficients<float>;
-    const int b = soloBand.load();
+    int b = soloBand.load();
+    if (b >= 0) lastSoloBand = b; else b = lastSoloBand; // sigue sonando durante el fundido
     if (b < 0 || b >= numBands) return;
     const auto& B = bp[size_t(b)];
     const int type = int(B.type->load());
@@ -460,6 +471,15 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         preRing.push(mono);
     }
 
+    const int ringStart = ringPos;
+    for (int i = 0; i < totalSamples; ++i)
+    {
+        const size_t at = size_t((ringStart + i) & (ringSize - 1));
+        dryRing[0][at] = mainBus.getSample(0, i);
+        dryRing[1][at] = mainBus.getSample(isStereo ? 1 : 0, i);
+    }
+    ringPos = (ringStart + totalSamples) & (ringSize - 1);
+
     if (lookLen > 0) // el detector oye el sidechain antes de que salga el audio
     {
         for (int i = 0; i < totalSamples; ++i)
@@ -496,13 +516,14 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
     bool anySpectralActive = false;
     for (const auto& B : bp)
         anySpectralActive = anySpectralActive || (B.created->load() > 0.5f && B.bypassed->load() < 0.5f && B.spec->load() > 0.5f
+                                                  && ! (B.duck->load() > 0.5f && B.sc->load() > 0.5f && scPtr != nullptr)
                                                   && int(B.type->load()) <= 2 && std::abs(B.dyn->load()) > 0.05f);
 
     int phaseMode = static_cast<int>(pPhaseMode->load());
     int baseLat = (phaseMode == 2 ? (linHopSize + linHalfFir) : (phaseMode == 1 ? int(oversampler.getLatencyInSamples()) : 0));
     setLatencySamples(baseLat + lookLen + (anySpectralActive ? specFftSize : 0));
 
-    if (phaseMode == 2 && soloBand.load() < 0)
+    if (phaseMode == 2)
     {
         activeFilterSampleRate = currentSampleRate;
         updateFilters(mainBus, scPtr);
@@ -552,12 +573,7 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         juce::dsp::AudioBlock<float> fullBlock(mainBus);
         auto osBlock = oversampler.processSamplesUp(fullBlock);
         juce::dsp::ProcessContextReplacing<float> osCtx(osBlock);
-        int solo = soloBand.load();
-        if (solo >= 0 && solo < numBands)
-        {
-            processSolo(osCtx);
-        }
-        else
+        
         {
             int osN = int(osBlock.getNumSamples());
             for (int i = 0; i < numBands; ++i)
@@ -616,12 +632,7 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
             juce::dsp::AudioBlock<float> block(mainSub);
             juce::dsp::ProcessContextReplacing<float> context(block);
 
-            int solo = soloBand.load();
-            if (solo >= 0 && solo < numBands)
-            {
-                processSolo(context);
-            }
-            else
+            
             {
                 for (int i = 0; i < numBands; ++i)
                 {
@@ -672,7 +683,7 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         }
     }
 
-    if (anySpectralActive && soloBand.load() < 0)
+    if (anySpectralActive)
     {
         auto* wL = mainBus.getWritePointer(0);
         auto* wR = isStereo ? mainBus.getWritePointer(1) : nullptr;
@@ -697,6 +708,90 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
                 specHopCounter = 0;
                 processSpectralFrame(isStereo, haveSC);
             }
+        }
+    }
+
+    // ----- Duck: baja todo el volumen, con 10 ms de anticipacion, asi no escapa el primer golpe
+    const int extraLat = baseLat + (anySpectralActive ? specFftSize : 0);
+    {
+        struct Duck { int band; float range, aC, rC; };
+        std::array<Duck, numBands> list {};
+        int count = 0;
+        for (int b = 0; b < numBands; ++b)
+        {
+            const auto& B = bp[size_t(b)];
+            if (scPtr != nullptr && B.created->load() > 0.5f && B.bypassed->load() < 0.5f && B.duck->load() > 0.5f
+                && B.sc->load() > 0.5f && std::abs(B.dyn->load()) > 0.05f)
+                list[size_t(count++)] = { b, B.dyn->load(),
+                    std::exp(-1.0f / float(currentSampleRate * juce::jmax(0.00001f, B.atk->load() * 0.001f))),
+                    std::exp(-1.0f / float(currentSampleRate * B.rel->load() * 0.001f)) };
+            else
+                duckEnv[size_t(b)] = 0.0f;
+        }
+        const float smooth = 1.0f - std::exp(-1.0f / float(currentSampleRate * 0.0012));
+        const float* sL = scPtr != nullptr ? scBus.getReadPointer(0) : nullptr;
+        const float* sR = scPtr != nullptr ? scBus.getReadPointer(scBus.getNumChannels() > 1 ? 1 : 0) : nullptr;
+        std::array<float, numBands> shown {};
+        for (int i = 0; i < totalSamples; ++i)
+        {
+            float targetDb = 0.0f;
+            const float rect = sL != nullptr ? juce::jmax(std::abs(sL[i]), std::abs(sR[i])) : 0.0f;
+            for (int n = 0; n < count; ++n)
+            {
+                const auto& D = list[size_t(n)];
+                float& env = duckEnv[size_t(D.band)];
+                int& hold = duckHold[size_t(D.band)];
+                if (rect > env) env = env * D.aC + rect * (1.0f - D.aC);
+                if (rect >= env * 0.7f && rect > 1.0e-4f) hold = lookLen;
+                else if (hold > 0) --hold;
+                else if (rect < env) env = env * D.rC + rect * (1.0f - D.rC);
+                const float amount = juce::jlimit(0.0f, 1.0f, (juce::Decibels::gainToDecibels(env, -80.0f) + 48.0f) / 14.0f);
+                targetDb += D.range * amount;
+                shown[size_t(D.band)] = D.range * amount;
+            }
+            duckSmDb += smooth * (targetDb - duckSmDb);
+
+            const size_t at = size_t((ringStart + i) & (ringSize - 1));
+            duckRing[at] = duckSmDb;
+            const float nowDb = duckRing[size_t((ringStart + i + ringSize - extraLat) & (ringSize - 1))];
+            if (std::abs(nowDb) > 0.001f)
+            {
+                const float g = juce::Decibels::decibelsToGain(juce::jlimit(-60.0f, 30.0f, nowDb), -100.0f);
+                for (int c = 0; c < (isStereo ? 2 : 1); ++c)
+                    mainBus.getWritePointer(c)[i] *= g;
+            }
+        }
+        for (int n = 0; n < count; ++n)
+            currentDynOffsetDb[size_t(list[size_t(n)].band)].store(shown[size_t(list[size_t(n)].band)]);
+    }
+
+    // ----- Solo: fundido de 15 ms entre la salida normal y la zona escuchada
+    {
+        const float target = soloBand.load() >= 0 ? 1.0f : 0.0f;
+        const float step = 1.0f / float(currentSampleRate * 0.015);
+        const int latency = lookLen + extraLat;
+        activeFilterSampleRate = currentSampleRate;
+        for (int off = 0; off < totalSamples; off += soloBuffer.getNumSamples())
+        {
+            const int n = juce::jmin(soloBuffer.getNumSamples(), totalSamples - off);
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < n; ++i)
+                    soloBuffer.setSample(c, i, dryRing[size_t(c)][size_t((ringStart + off + i + ringSize - latency) & (ringSize - 1))]);
+            if (target == 0.0f && soloMix == 0.0f) continue;
+            juce::dsp::AudioBlock<float> soloBlock(soloBuffer.getArrayOfWritePointers(), 2, size_t(n));
+            juce::dsp::ProcessContextReplacing<float> soloCtx(soloBlock);
+            processSolo(soloCtx);
+            float mix = soloMix;
+            for (int i = 0; i < n; ++i)
+            {
+                mix = target > mix ? juce::jmin(target, mix + step) : juce::jmax(target, mix - step);
+                for (int c = 0; c < (isStereo ? 2 : 1); ++c)
+                {
+                    float& out = mainBus.getWritePointer(c)[off + i];
+                    out += mix * (soloBuffer.getSample(c, i) - out);
+                }
+            }
+            soloMix = mix;
         }
     }
 
@@ -782,6 +877,7 @@ void LoboEQ4AudioProcessor::processSpectralFrame(bool stereo, bool haveSC)
         const int type = int(B.type->load()), place = juce::jlimit(0, 4, int(B.placement->load()));
         const float range = B.dyn->load();
         if (B.created->load() < 0.5f || B.bypassed->load() > 0.5f || B.spec->load() < 0.5f
+            || (haveSC && B.sc->load() > 0.5f && B.duck->load() > 0.5f)
             || type > 2 || std::abs(range) <= 0.05f) continue;
 
         // forma de la banda (0..1), solo se recalcula si cambia
@@ -833,16 +929,32 @@ void LoboEQ4AudioProcessor::processSpectralFrame(bool stereo, bool haveSC)
             specCum[size_t(k) + 1] = specCum[size_t(k)] + juce::jmax(-80.0f, specLevel[size_t(k)]);
 
         const float d = B.density->load() * 0.01f;
-        const float margin = 12.0f - 16.0f * d; // dB por encima del entorno
+        const float margin = 10.0f - 11.0f * d;               // cuanto debe sobresalir
+        const float spread = std::pow(2.0f, 0.02f + 0.30f * d); // ancho de cada reduccion (octavas)
         auto& out = specGainDb[size_t(place)];
-        std::array<float, specBins> g {};
+        std::array<float, specBins> raw {}, g {};
         for (int k = 1; k < specBins - 1; ++k)
         {
-            if (shape[size_t(k)] < 0.02f || specLevel[size_t(k)] < -72.0f) continue;
-            const int lo = juce::jmax(0, int(float(k) * 0.6f) - 3), hi = juce::jmin(specBins - 1, int(float(k) * 1.65f) + 3);
+            if (shape[size_t(k)] < 0.02f || specLevel[size_t(k)] < -78.0f) continue;
+            const int lo = juce::jmax(0, int(float(k) * 0.63f) - 4), hi = juce::jmin(specBins - 1, int(float(k) * 1.6f) + 4);
             const float around = (specCum[size_t(hi) + 1] - specCum[size_t(lo)]) / float(hi - lo + 1);
-            const float amount = juce::jlimit(0.0f, 1.0f, (specLevel[size_t(k)] - around - margin) / 9.0f);
-            g[size_t(k)] = range * amount * shape[size_t(k)];
+            const float over = juce::jlimit(0.0f, 1.0f, (specLevel[size_t(k)] - around - margin + 3.0f) / 15.0f);
+            raw[size_t(k)] = over * over * (3.0f - 2.0f * over); // rodilla suave
+        }
+        std::array<float, specBins> wide {};
+        for (int k = 1; k < specBins - 1; ++k) // ensancha cada pico sin perder profundidad
+        {
+            const int lo = juce::jmax(1, int(float(k) / spread)), hi = juce::jmin(specBins - 2, int(float(k) * spread + 0.999f));
+            float m = 0.0f;
+            for (int n = lo; n <= hi; ++n) m = juce::jmax(m, raw[size_t(n)]);
+            wide[size_t(k)] = m;
+        }
+        for (int k = 1; k < specBins - 1; ++k)
+        {
+            const int lo = juce::jmax(1, int(float(k) / spread) - 1), hi = juce::jmin(specBins - 2, int(float(k) * spread) + 1);
+            float sum = 0.0f;
+            for (int n = lo; n <= hi; ++n) sum += wide[size_t(n)];
+            g[size_t(k)] = range * shape[size_t(k)] * sum / float(hi - lo + 1);
         }
         for (int k = 1; k < specBins - 1; ++k)
             out[size_t(k)] += 0.25f * g[size_t(k - 1)] + 0.5f * g[size_t(k)] + 0.25f * g[size_t(k + 1)];
@@ -850,8 +962,13 @@ void LoboEQ4AudioProcessor::processSpectralFrame(bool stereo, bool haveSC)
         for (int s = 0; s < numSpecSlices; ++s)
         {
             const float f = 20.0f * std::pow(1000.0f, float(s) / float(numSpecSlices - 1));
-            const int k = juce::jlimit(1, specBins - 2, juce::roundToInt(f / binHz));
-            currentSpecSliceDb[size_t(b)][size_t(s)].store(g[size_t(k)], std::memory_order_relaxed);
+            const float pos = juce::jlimit(1.0f, float(specBins - 3), f / binHz);
+            const int k = int(pos);
+            float v = g[size_t(k)] + (g[size_t(k) + 1] - g[size_t(k)]) * (pos - float(k));
+            const int next = juce::jmin(specBins - 2, int(f * 1.037f / binHz)); // no perder picos entre puntos
+            for (int n = k + 1; n <= next; ++n)
+                if (std::abs(g[size_t(n)]) > std::abs(v)) v = g[size_t(n)];
+            currentSpecSliceDb[size_t(b)][size_t(s)].store(v, std::memory_order_relaxed);
         }
     }
 
@@ -876,6 +993,6 @@ void LoboEQ4AudioProcessor::processSpectralFrame(bool stereo, bool haveSC)
     {
         specFFT.perform(specData[size_t(c)].data(), specWorkIn.data(), true);
         for (int n = 0; n < specFftSize; ++n)
-            specOutAccum[size_t(c)][size_t((specWritePos + n) & (specFftSize - 1))] += specWorkIn[size_t(n)].real() * specHann[size_t(n)] * (2.0f / 3.0f);
+            specOutAccum[size_t(c)][size_t((specWritePos + n) & (specFftSize - 1))] += specWorkIn[size_t(n)].real() * specHann[size_t(n)] * (1.0f / 3.0f);
     }
 }
