@@ -66,6 +66,7 @@ private:
     std::vector<float> anWork;
     std::vector<double> anCum;
     juce::uint32 lastPre = 0, lastPost = 0, lastSc = 0;
+    float refinePeak(float approx);
     void updateTrace(const LoboEQ4AudioProcessor::AnalyzerRing&, juce::uint32& last, Trace&, float dt, float floorDb);
 
 
