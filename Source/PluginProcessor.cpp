@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include <complex>
 #include "PluginEditor.h"
 
 LoboEQ4AudioProcessor::LoboEQ4AudioProcessor()
@@ -74,16 +75,31 @@ std::array<float, 6> LoboEQ4AudioProcessor::makeStage(int type, int slopeIdx, in
     if (type == 8) return AC::makeAllPass(sr, freq, q);
     if (n < 2) return AC::makePeakFilter(sr, freq, q, lin(gainDb));
 
-    // campana con pendiente: dos flancos Butterworth, meseta plana
-    const int half = n / 2;
-    if (stage >= half * 2) return AC::makePeakFilter(sr, freq, q, 1.0f);
-    const float octaves = juce::jmax(1.4f / float(half), 2.0f * std::asinh(0.5f / q) / std::log(2.0f));
-    // compensa el solape de los dos flancos para que el centro llegue a la ganancia pedida
-    const float x = std::pow(2.0f, octaves * 2.0f * float(half));
-    gainDb *= (x + 1.0f) / (x - 1.0f);
-    const bool upper = stage >= half;
-    const float edge = juce::jlimit(10.0f, float(sr) * 0.45f, freq * std::pow(2.0f, (upper ? 0.5f : -0.5f) * octaves));
-    return AC::makeHighShelf(sr, edge, butter(stage % half, half), lin((upper ? -gainDb : gainDb) / float(half)));
+    // campana de orden alto: shelf Butterworth llevado a pasabanda (una biquad por etapa)
+    using Cx = std::complex<double>;
+    const double pi = juce::MathConstants<double>::pi;
+    const double octaves = 2.0 * std::asinh(0.5 / double(q)) / std::log(2.0);
+    const double width = juce::jlimit(1.0e-4, 0.9 * pi,
+        2.0 * pi * double(freq) * (std::pow(2.0, octaves * 0.5) - std::pow(2.0, -octaves * 0.5)) / sr);
+    const double W = std::tan(width * 0.5), cw = std::cos(2.0 * pi * double(freq) / sr);
+    const double g = std::sqrt(std::pow(10.0, double(gainDb) / (20.0 * n)));
+
+    if (stage >= 2 * (n / 2)) // polo real cuando el numero de etapas es impar
+        return { float(1.0 + g * W), float(-2.0 * cw), float(1.0 - g * W),
+                 float(1.0 + W / g), float(-2.0 * cw), float(1.0 - W / g) };
+
+    const Cx proto = std::polar(1.0, pi * 0.5 + pi * double(2 * (stage / 2) + 1) / double(2 * n));
+    auto root = [&](Cx r)
+    {
+        const Cx d = std::sqrt(Cx(cw * cw - 1.0) + r * r * W * W);
+        const Cx u = (cw + d) / (1.0 - r * W), v = (cw - d) / (1.0 - r * W);
+        const bool uFirst = std::abs(std::arg(u)) < std::abs(std::arg(v));
+        return (uFirst == (stage % 2 == 0)) ? u : v;
+    };
+    const Cx zero = root(proto * g), pole = root(proto / g);
+    const double k = std::abs((1.0 - proto * g * W) / (1.0 - proto / g * W));
+    return { float(k), float(-2.0 * k * zero.real()), float(k * std::norm(zero)),
+             1.0f, float(-2.0 * pole.real()), float(std::norm(pole)) };
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout LoboEQ4AudioProcessor::createParameterLayout()
