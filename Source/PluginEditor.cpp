@@ -37,7 +37,47 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
     setLookAndFeel(&lnf);
     setSize(1080, 620);
     setResizable(true, true);
-    setResizeLimits(820, 480, 1920, 1080);
+    setResizeLimits(820, 480, 3840, 2160);
+
+    for (auto* b : { &scaleButton, &fullButton })
+    {
+        b->setColour(juce::TextButton::buttonColourId, juce::Colour(0xff232630));
+        addAndMakeVisible(*b);
+    }
+    uiScale = float(audioProcessor.apvts.state.getProperty("uiScale", 1.0));
+    scaleButton.setButtonText(juce::String(juce::roundToInt(uiScale * 100.0f)) + "%");
+    setScaleFactor(uiScale);
+    scaleButton.onClick = [this]
+    {
+        juce::PopupMenu menu;
+        for (int pct : { 75, 100, 125, 150 })
+            menu.addItem(pct, juce::String(pct) + "%", true, pct == juce::roundToInt(uiScale * 100.0f));
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(scaleButton),
+                           [safe = juce::Component::SafePointer<LoboEQ4AudioProcessorEditor>(this)](int pct)
+        {
+            if (safe == nullptr || pct == 0) return;
+            safe->uiScale = float(pct) / 100.0f;
+            safe->audioProcessor.apvts.state.setProperty("uiScale", safe->uiScale, nullptr);
+            safe->scaleButton.setButtonText(juce::String(pct) + "%");
+            safe->setScaleFactor(safe->uiScale);
+        });
+    };
+    fullButton.onClick = [this]
+    {
+        if (isFull)
+            setSize(normalSize.x, normalSize.y);
+        else if (auto* display = juce::Desktop::getInstance().getDisplays().getDisplayForRect(getScreenBounds()))
+        {
+            normalSize = { getWidth(), getHeight() };
+            const auto screen = display->userArea;
+            setSize(juce::roundToInt(float(screen.getWidth() - 24) / uiScale),
+                    juce::roundToInt(float(screen.getHeight() - 90) / uiScale)); // margen para el marco del DAW
+        }
+        else
+            return;
+        isFull = !isFull;
+        fullButton.setButtonText(isFull ? "Salir" : "Full");
+    };
 
     for (int i = 0; i < LoboEQ4AudioProcessor::numBands; ++i)
     {
@@ -545,12 +585,12 @@ float LoboEQ4AudioProcessorEditor::xToFreq(float x, juce::Rectangle<float> area)
 
 float LoboEQ4AudioProcessorEditor::dbToY(float db, juce::Rectangle<float> area) const
 {
-    return juce::jmap(juce::jlimit(-viewRangeDb, viewRangeDb, db), -viewRangeDb, viewRangeDb, area.getBottom() - 28.0f, area.getY() + 24.0f);
+    return juce::jmap(juce::jlimit(-viewRangeDb, viewRangeDb, db), -1.3f * viewRangeDb, viewRangeDb, area.getBottom() - 28.0f, area.getY() + 24.0f);
 }
 
 float LoboEQ4AudioProcessorEditor::yToDb(float y, juce::Rectangle<float> area) const
 {
-    return juce::jlimit(-viewRangeDb, viewRangeDb, juce::jmap(y, area.getBottom() - 28.0f, area.getY() + 24.0f, -viewRangeDb, viewRangeDb));
+    return juce::jlimit(-viewRangeDb, viewRangeDb, juce::jmap(y, area.getBottom() - 28.0f, area.getY() + 24.0f, -1.3f * viewRangeDb, viewRangeDb));
 }
 
 void LoboEQ4AudioProcessorEditor::drawGrid(juce::Graphics& g, juce::Rectangle<float> area)
@@ -664,7 +704,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
     juce::Graphics::ScopedSaveState clipState(g);
     g.reduceClipRegion(area.getSmallestIntegerContainer());
     // las curvas salen de la pantalla en lugar de quedarse pegadas abajo
-    auto curveY = [&](float db) { return juce::jmap(db, -viewRangeDb, viewRangeDb, area.getBottom() - 28.0f, area.getY() + 24.0f); };
+    auto curveY = [&](float db) { return juce::jmap(db, -1.3f * viewRangeDb, viewRangeDb, area.getBottom() - 28.0f, area.getY() + 24.0f); };
     double sr = audioProcessor.getCurrentSampleRate();
     int numPts = int(area.getWidth() / 3.0f) + 2;
     std::vector<float> totalDb(size_t(numPts), 0.0f);
@@ -1091,6 +1131,8 @@ void LoboEQ4AudioProcessorEditor::resized()
     helpBtnRect = helpButton.getBounds().toFloat();
 
     phaseBox.setBounds(12, getHeight() - 28, 126, 22);
+    scaleButton.setBounds(146, getHeight() - 28, 52, 22);
+    fullButton.setBounds(204, getHeight() - 28, 48, 22);
     analyzerBtnRect = { float(getWidth() - 290), float(getHeight() - 28), 118.0f, 22.0f };
     powerBtnRect    = { float(getWidth() - 166), float(getHeight() - 28), 22.0f, 22.0f };
     autoGainBtn.setBounds(getWidth() - 140, getHeight() - 28, 52, 22);

@@ -53,6 +53,10 @@ private:
 
     static constexpr int numPoints = 640;
     using Trace = std::array<float, numPoints>;
+    juce::TextButton scaleButton { "100%" }, fullButton { "Full" };
+    float uiScale = 1.0f;
+    bool isFull = false;
+    juce::Point<int> normalSize { 1080, 620 };
     float holdL = 0.0f, holdR = 0.0f, peakMax = 0.0f;
     int holdTimerL = 0, holdTimerR = 0;
     Trace scopeData {}, preScopeData {}, scScopeData {}, grabScopeData {};
