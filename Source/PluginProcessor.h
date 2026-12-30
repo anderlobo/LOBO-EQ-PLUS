@@ -43,9 +43,10 @@ public:
     static constexpr int linHopSize  = linFftSize / 2;
     static constexpr int linHalfFir  = 2048;
     static constexpr int linFirLen   = linHalfFir * 2 + 1;
-    static constexpr int specFftOrder = 11;
+    static constexpr int specFftOrder = 12;
     static constexpr int specFftSize  = 1 << specFftOrder;
     static constexpr int specHopSize  = specFftSize / 8;
+    static constexpr int numSpecPoints = 89;   // un filtro cada 1/8 de octava desde 10 Hz
     static constexpr int numSpecSlices = 192;
     static constexpr int specBins = specFftSize / 2 + 1;
 
@@ -89,6 +90,7 @@ public:
         }
     };
     std::array<float, numBands> smF {}, smG {}, smQ {};
+    std::array<float, numBands> dynFade {}; // 0 = la banda la mueve Spectral/Duck, 1 = dinamica normal
     std::array<float, numBands> dynSm {};
     std::array<int, numBands> holdLeft {};
     std::array<juce::dsp::ProcessorDuplicator<juce::dsp::IIR::Filter<float>,
@@ -109,6 +111,7 @@ public:
     AnalyzerRing preRing, postRing, scRing;
 
     std::atomic<float> outPeakL { 0.0f }, outPeakR { 0.0f };
+    std::atomic<float> scPeak { 0.0f };
     std::array<std::atomic<float>, numBands> currentDynOffsetDb {};
     std::array<std::array<std::atomic<float>, numSpecSlices>, numBands> currentSpecSliceDb {};
     std::atomic<int> soloBand { -1 };
@@ -169,14 +172,25 @@ private:
     juce::dsp::FFT specFFT { specFftOrder };
     std::array<float, specFftSize> specHann {};
     std::array<std::array<float, specFftSize>, 4> specInRing {}; // L, R, sidechain L, sidechain R
-    std::array<std::array<float, specFftSize>, 2> specOutAccum {};
-    std::array<std::array<float, specBins>, numBands> specEnv {}, specShape {};
+    using SpecPoints = std::array<float, numSpecPoints>;
+    std::array<SpecPoints, numBands> specEnv {}, specShape {};
     std::array<std::array<float, 4>, numBands> specShapeKey {};
     std::array<std::array<juce::dsp::Complex<float>, specFftSize>, 4> specData {};
-    std::array<std::array<float, specBins>, 5> specGainDb {};
-    std::array<float, specBins> specLevel {};
-    std::array<float, specBins + 1> specCum {};
     std::array<juce::dsp::Complex<float>, specFftSize> specWorkIn {};
+    // banco de campanas sin latencia: 5 colocaciones (estereo, mid, side, left, right)
+    struct SpecCell { float cur = 0, a1 = 0, a2 = 0, a3 = 0, m1 = 0; std::array<float, 2> ic1 {}, ic2 {}; bool on = false; };
+    std::array<std::array<SpecCell, numSpecPoints>, 5> specCells {};
+    std::array<SpecPoints, 5> specTarget {};
+    SpecPoints specG {};
+    std::array<std::array<float, 17>, numSpecPoints> specOverlap {};
+    std::array<std::array<int, numSpecPoints>, 5> specLive {};
+    std::array<int, 5> specLiveCount {};
+    int specControlCounter = 0;
+    bool specBusy = false;
+    static float specPointFreq(int i) { return 10.0f * std::pow(2.0f, float(i) / 8.0f); }
+    void prepareSpectral();
+    void updateSpecCells();
+    void runSpectral(float* l, float* r, const float* sl, const float* sr, int num, bool active);
     void processSpectralFrame(bool stereo, bool haveSC);
     int specWritePos = 0, specHopCounter = 0;
 

@@ -394,8 +394,17 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
     duckBtn.setClickingTogglesState(true);
     duckBtn.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff38bdf8));
     duckBtn.setTooltip("Con SC: baja todo el volumen para que no pase el primer golpe");
-    duckBtn.onClick = [this]
+    auto giveRange = [this](float db)
     {
+        const auto id = "band" + juce::String(selectedBand) + "_dyn";
+        if (auto* p = audioProcessor.apvts.getParameter(id))
+            if (std::abs(audioProcessor.apvts.getRawParameterValue(id)->load()) < 0.05f)
+                p->setValueNotifyingHost(p->convertTo0to1(db));
+    };
+    specBandBtn.onClick = [this, giveRange] { if (specBandBtn.getToggleState()) giveRange(-12.0f); };
+    duckBtn.onClick = [this, giveRange]
+    {
+        if (duckBtn.getToggleState()) giveRange(-18.0f);
         if (duckBtn.getToggleState() && !scBandButton.getToggleState())
             scBandButton.setToggleState(true, juce::sendNotificationSync);
     };
@@ -546,7 +555,7 @@ void LoboEQ4AudioProcessorEditor::updateTrace(const LoboEQ4AudioProcessor::Analy
     const double scale = 4.0 / double(win);
 
     const int res = specResBox.getSelectedId();
-    const double oct = res == 1 ? 1.0 / 6.0 : (res == 2 ? 1.0 / 9.0 : 1.0 / 24.0);
+    const double oct = res == 1 ? 1.0 / 6.0 : (res == 2 ? 1.0 / 12.0 : 1.0 / 24.0);
     const double rel = std::pow(2.0, oct * 0.5) - std::pow(2.0, -oct * 0.5);
     const int speed = specSpeedBox.getSelectedId();
     const float fall = (speed == 1 ? 12.0f : (speed == 3 ? 60.0f : 30.0f)) * dt / -floorDb;
@@ -557,24 +566,35 @@ void LoboEQ4AudioProcessorEditor::updateTrace(const LoboEQ4AudioProcessor::Analy
     for (int i = 0; i < numPoints; ++i)
     {
         const float f = pointFreq(i);
-        const double pos = double(f) * n / sr + 0.5; // centro en bins
-        const double w = juce::jmax(2.0, double(f) * rel * n / sr);
-        auto at = [&](double x)
+        const double pos = double(f) * n / sr; // centro en bins
+        const double half = double(f) * rel * n / sr;
+        // cubica (Catmull-Rom): curva redonda en graves, donde hay pocos bins
+        const double x = juce::jlimit(1.0, double(n / 2) - 3.0, pos);
+        const int k0 = int(x);
+        const double t = x - k0;
+        const double p0 = anWork[size_t(k0 - 1)], p1 = anWork[size_t(k0)], p2 = anWork[size_t(k0 + 1)], p3 = anWork[size_t(k0 + 2)];
+        double peak = juce::jmax(0.0, 0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
+                                             + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t * t * t));
+        if (half > 2.0) // en agudos: media ponderada que resalta picos sin crear mesetas
         {
-            x = juce::jlimit(0.0, double(n / 2) - 1.001, x);
-            const int k = int(x);
-            return double(anWork[size_t(k)]) + double(anWork[size_t(k) + 1] - anWork[size_t(k)]) * (x - k);
-        };
-        const double x0 = pos - 0.5 - w * 0.5, x1 = pos - 0.5 + w * 0.5;
-        double peak = juce::jmax(at(x0), at(x1));
-        for (int k = juce::jmax(0, int(std::ceil(x0))); k <= juce::jmin(n / 2 - 1, int(x1)); ++k)
-            peak = juce::jmax(peak, double(anWork[size_t(k)]));
+            double acc = 0.0, weight = 0.0;
+            for (int k = juce::jmax(0, int(std::ceil(pos - half))); k <= juce::jmin(n / 2 - 1, int(pos + half)); ++k)
+            {
+                const double wk = 0.5 + 0.5 * std::cos(juce::MathConstants<double>::pi * (k - pos) / half);
+                const double a2 = double(anWork[size_t(k)]) * double(anWork[size_t(k)]);
+                acc += wk * a2 * a2;
+                weight += wk;
+            }
+            const double wide = std::sqrt(std::sqrt(acc / juce::jmax(1.0e-9, weight)));
+            const double mix = juce::jlimit(0.0, 1.0, (half - 2.0) / 6.0);
+            peak += (wide - peak) * mix;
+        }
         const float db = float(20.0 * std::log10(peak * scale + 1.0e-10)) + tilt * std::log2(f / 1000.0f);
         target[size_t(i)] = (db - floorDb) / -floorDb;
     }
     for (int i = 0; i < numPoints; ++i)
     {
-        const float t = juce::jlimit(0.0f, 1.0f, 0.25f * target[size_t(juce::jmax(0, i - 1))] + 0.5f * target[size_t(i)]
+        const float t = juce::jlimit(-0.2f, 1.0f, 0.25f * target[size_t(juce::jmax(0, i - 1))] + 0.5f * target[size_t(i)]
                                                  + 0.25f * target[size_t(juce::jmin(numPoints - 1, i + 1))]);
         float& v = trace[size_t(i)];
         v = t > v ? v + (t - v) * rise : juce::jmax(t, v - fall);
@@ -643,7 +663,7 @@ void LoboEQ4AudioProcessorEditor::timerCallback()
     hasSignal = false;
     for (auto* t : { &preScopeData, &scopeData, &scScopeData })
         for (float v : *t)
-            hasSignal = hasSignal || v > 0.002f;
+            hasSignal = hasSignal || v > -0.19f;
 
     {
         auto* hub = audioProcessor.sharedSpectrum.operator->();
@@ -800,7 +820,7 @@ void LoboEQ4AudioProcessorEditor::drawSpectrum(juce::Graphics& g, juce::Rectangl
         {
             const float x = freqToX(pointFreq(i), area);
             const float d = data[size_t(i)]; // 0 = suelo del rango, 1 = 0 dBFS
-            const float y = d <= 0.002f ? area.getBottom() + 4.0f : juce::jmap(d, 0.0f, 1.0f, float(getHeight() - 38), 70.0f);
+            const float y = d <= -0.195f ? area.getBottom() + 4.0f : juce::jmap(d, 0.0f, 1.0f, float(getHeight() - 38), 70.0f);
             if (i == 0) strokePath.startNewSubPath(x, y);
             else        strokePath.lineTo(x, y);
         }
@@ -931,7 +951,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
             float f = xToFreq(area.getX() + px, area);
             float dbS = response(f, gain);
             float dbD = magnitude(dynStages, f);
-            if (!bypassed) totalDb[size_t(idx)] += dbD;
+            if (!bypassed) totalDb[size_t(idx)] += dbD + (isDuck ? dynOffset : 0.0f); // Duck baja toda la curva
 
             float x = area.getX() + px;
             float yS = curveY(dbS);
@@ -988,7 +1008,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
                 std::vector<float> base;
                 for (int s = 0; s < n; ++s)
                 {
-                    const float f = 20.0f * std::pow(1000.0f, float(s) / float(n - 1));
+                    const float f = 10.0f * std::pow(2000.0f, float(s) / float(n - 1));
                     const float x = freqToX(f, area), st = response(f, gain);
                     const float y = curveY(st + audioProcessor.currentSpecSliceDb[size_t(b)][size_t(s)].load());
                     base.push_back(curveY(st));
@@ -996,7 +1016,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
                     else        { top.lineTo(x, y);          fill.lineTo(x, y); }
                 }
                 for (int s = n - 1; s >= 0; --s)
-                    fill.lineTo(freqToX(20.0f * std::pow(1000.0f, float(s) / float(n - 1)), area), base[size_t(s)]);
+                    fill.lineTo(freqToX(10.0f * std::pow(2000.0f, float(s) / float(n - 1)), area), base[size_t(s)]);
                 fill.closeSubPath();
                 g.setColour(juce::Colour(0xffa855f7).withAlpha(0.30f));
                 g.fillPath(fill);
@@ -1056,7 +1076,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         for (int idx = 0; idx < numPts; ++idx)
         {
             float px = float(idx);
-            float y = curveY(totalDb[size_t(idx)]);
+            float y = juce::jmin(curveY(totalDb[size_t(idx)]), area.getBottom() - 24.0f); // con Duck profundo sigue a la vista
             if (idx == 0) masterCurve.startNewSubPath(area.getX() + px, y);
             else          masterCurve.lineTo(area.getX() + px, y);
         }
@@ -1070,6 +1090,33 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
     }
 
     drawNodeMiniPill(g, area);
+
+    // estado de Duck: cuanto baja, o por que no puede actuar
+    {
+        if (audioProcessor.scPeak.exchange(0.0f) > 1.0e-3f) scSeenMs = juce::Time::getMillisecondCounter();
+        bool any = false;
+        float down = 0.0f;
+        for (int b = 0; b < LoboEQ4AudioProcessor::numBands; ++b)
+        {
+            const auto prefix = "band" + juce::String(b) + "_";
+            auto v = [&](const char* k) { return audioProcessor.apvts.getRawParameterValue(prefix + k)->load(); };
+            if (v("created") < 0.5f || v("bypassed") > 0.5f || v("duck") < 0.5f || v("sc") < 0.5f) continue;
+            any = true;
+            down += audioProcessor.currentDynOffsetDb[size_t(b)].load();
+        }
+        if (any)
+        {
+            const bool heard = scSeenMs != 0 && juce::Time::getMillisecondCounter() - scSeenMs < 3000;
+            const juce::Rectangle<float> tag(area.getCentreX() - 130.0f, area.getY() + 6.0f, 260.0f, 22.0f);
+            g.setColour(juce::Colour(0xee1c1f28));
+            g.fillRoundedRectangle(tag, 6.0f);
+            g.setColour(heard ? juce::Colour(0xff38bdf8) : juce::Colour(0xfff59e0b));
+            g.drawRoundedRectangle(tag, 6.0f, 1.0f);
+            g.setFont(juce::FontOptions(12.0f, juce::Font::bold));
+            g.drawText(heard ? "DUCK  " + juce::String(down, 1) + " dB" : juce::String("DUCK: no llega audio al sidechain"),
+                       tag.toNearestInt(), juce::Justification::centred);
+        }
+    }
 }
 
 juce::Point<float> LoboEQ4AudioProcessorEditor::nodePos(int band) const
