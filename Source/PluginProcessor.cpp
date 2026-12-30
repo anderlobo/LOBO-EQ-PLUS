@@ -29,6 +29,7 @@ LoboEQ4AudioProcessor::LoboEQ4AudioProcessor()
         bp[size_t(i)].type      = apvts.getRawParameterValue(p + "type");
         bp[size_t(i)].slope     = apvts.getRawParameterValue(p + "slope");
         bp[size_t(i)].placement = apvts.getRawParameterValue(p + "placement");
+        bp[size_t(i)].spec      = apvts.getRawParameterValue(p + "spec");
     }
 }
 
@@ -54,13 +55,13 @@ std::array<float, 6> LoboEQ4AudioProcessor::makeStage(int type, int slopeIdx, in
             return { c[0], c[1], 0.0f, c[2], c[3], 0.0f };
         }
         float sq = butter(stage, n);
-        if (stage == 0) sq *= q / 0.707f;
+        if (stage == 0) sq *= q;
         return type == 3 ? AC::makeHighPass(sr, freq, sq) : AC::makeLowPass(sr, freq, sq);
     }
     if (type == 1 || type == 2) // shelf de orden alto real
     {
-        float sq = n > 1 ? butter(stage, n) : q;
-        if (n > 1 && stage == 0) sq *= q / 0.707f;
+        float sq = n > 1 ? butter(stage, n) : q * 0.707f;
+        if (n > 1 && stage == 0) sq *= q;
         return type == 1 ? AC::makeLowShelf(sr, freq, sq, lin(gainDb / float(n)))
                          : AC::makeHighShelf(sr, freq, sq, lin(gainDb / float(n)));
     }
@@ -135,7 +136,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout LoboEQ4AudioProcessor::creat
             juce::NormalisableRange<float>(-30.0f, 30.0f, 0.05f), 0.0f));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "q", "B" + juce::String(i + 1) + " Q",
-            juce::NormalisableRange<float>(0.1f, 18.0f, 0.01f, 0.4f), 0.75f));
+            juce::NormalisableRange<float>(0.1f, 18.0f, 0.01f, 0.4f), 1.0f));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "dyn", "B" + juce::String(i + 1) + " Dyn",
             juce::NormalisableRange<float>(-30.0f, 30.0f, 0.05f), 0.0f));
@@ -145,9 +146,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout LoboEQ4AudioProcessor::creat
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "rel", "B" + juce::String(i + 1) + " Rel",
             juce::NormalisableRange<float>(5.0f, 1000.0f, 1.0f, 0.4f), 80.0f));
+        layout.add(std::make_unique<juce::AudioParameterBool>(p + "spec", "B" + juce::String(i + 1) + " Spectral", false));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "density", "B" + juce::String(i + 1) + " Density",
-            juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f), 0.0f));
+            juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f), 50.0f));
 
         layout.add(std::make_unique<juce::AudioParameterChoice>(
             p + "type", "B" + juce::String(i + 1) + " Type",
@@ -193,13 +195,17 @@ void LoboEQ4AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock
     outGainSmoothed.reset(currentSampleRate, 0.02);
     autoGainEnv = 1.0f;
     linBufPos = 0;
+    for (auto& r : specInRing) r.fill(0.0f);
+    for (auto& f : soloFilters) f.prepare(spec);
+    dynSm.fill(0.0f);
+    holdLeft.fill(0);
+    for (auto& k : specShapeKey) k.fill(-1.0f);
     for (int c = 0; c < 2; ++c)
     {
         linInBuf[size_t(c)].fill(0.0f);
         lookBuf[size_t(c)].fill(0.0f);
         linOutBuf[size_t(c)].fill(0.0f);
         linOverlap[size_t(c)].fill(0.0f);
-        specInRing[size_t(c)].fill(0.0f);
         specOutAccum[size_t(c)].fill(0.0f);
     }
     specWritePos = 0;
@@ -217,68 +223,65 @@ void LoboEQ4AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock
 void LoboEQ4AudioProcessor::updateLinearPhaseKernels(bool force)
 {
     bool changed = force || linKernelDirty;
-    bool newHasMS = false;
     for (int b = 0; b < numBands; ++b)
     {
         const auto& B = bp[size_t(b)];
-        bool cr = B.created->load() > 0.5f;
-        bool by = B.bypassed->load() > 0.5f;
-        float bf = B.freq->load();
-        float bg = B.gain->load() + currentDynOffsetDb[b].load();
-        float bq = B.q->load();
-        int t    = static_cast<int>(B.type->load());
-        int sl   = static_cast<int>(B.slope->load());
-        int pl   = static_cast<int>(B.placement->load());
-        if (cr && !by && (pl == 1 || pl == 2)) newHasMS = true;
+        const BandSnap now { B.freq->load(), B.gain->load() + currentDynOffsetDb[size_t(b)].load(), B.q->load(), 0.0f,
+                             int(B.type->load()), int(B.slope->load()), int(B.placement->load()),
+                             B.created->load() > 0.5f, B.bypassed->load() > 0.5f };
         auto& S = prevLinSnap[size_t(b)];
-        if (S.cr != cr || S.by != by || S.t != t || S.s != sl || S.pl != pl ||
-            std::abs(S.f - bf) > 0.05f || std::abs(S.g - bg) > 0.03f || std::abs(S.q - bq) > 0.005f)
+        if (S.cr != now.cr || S.by != now.by || S.t != now.t || S.s != now.s || S.pl != now.pl ||
+            std::abs(S.f - now.f) > 0.05f || std::abs(S.g - now.g) > 0.03f || std::abs(S.q - now.q) > 0.005f)
         {
             changed = true;
-            S = { bf, bg, bq, 0.0f, t, sl, pl, cr, by };
+            S = now;
         }
     }
     if (!changed) return;
     linKernelDirty = false;
-    linHasMS = newHasMS;
 
-    for (int ch = 0; ch < 2; ++ch)
+    constexpr int half = linFftSize / 2;
+    for (auto& m : linMag) m.fill(1.0f);
+    for (const auto& S : prevLinSnap)
     {
-        linWorkIn.fill({ 0.0f, 0.0f });
-        for (int k = 0; k <= linFftSize / 2; ++k)
+        if (!S.cr || S.by) continue;
+        const int stages = (S.t == 7) ? 2 : slopeIndexToStages(S.s);
+        for (int s = 0; s < stages; ++s)
         {
-            float freq = juce::jmax(10.0f, float(k) * float(currentSampleRate) / float(linFftSize));
-            double mag = 1.0;
-            for (int b = 0; b < numBands; ++b)
+            const auto k6 = makeStage(S.t, S.s, s, currentSampleRate, S.f, S.q, juce::jlimit(-30.0f, 30.0f, S.g));
+            for (int k = 0; k <= half; ++k)
             {
-                const auto& S = prevLinSnap[size_t(b)];
-                if (!S.cr || S.by) continue;
-                bool applies = (S.pl == 0) || (linHasMS ? ((ch == 0 && S.pl == 1) || (ch == 1 && S.pl == 2))
-                                                        : ((ch == 0 && S.pl == 3) || (ch == 1 && S.pl == 4)));
-                if (!applies) continue;
-
-                const int stages = (S.t == 7) ? 2 : slopeIndexToStages(S.s);
-                juce::dsp::IIR::Coefficients<float> c;
-                for (int s = 0; s < stages; ++s)
-                {
-                    c = makeStage(S.t, S.s, s, currentSampleRate, S.f, S.q, juce::jlimit(-30.0f, 30.0f, S.g));
-                    mag *= c.getMagnitudeForFrequency(freq, currentSampleRate);
-                }
+                const double w = juce::MathConstants<double>::twoPi * k / linFftSize;
+                const std::complex<double> z1 = std::polar(1.0, -w), z2 = z1 * z1;
+                const auto num = double(k6[0]) + double(k6[1]) * z1 + double(k6[2]) * z2;
+                const auto den = double(k6[3]) + double(k6[4]) * z1 + double(k6[5]) * z2;
+                linMag[size_t(juce::jlimit(0, 4, S.pl))][size_t(k)] *= float(std::abs(num) / std::abs(den));
             }
-            linWorkIn[size_t(k)] = { float(mag), 0.0f };
-            if (k > 0 && k < linFftSize / 2)
-                linWorkIn[size_t(linFftSize - k)] = { float(mag), 0.0f };
         }
+    }
 
+    for (int path = 0; path < 4; ++path)
+    {
+        const bool left = path < 2, same = (path == 0 || path == 3);
+        linWorkIn.fill({ 0.0f, 0.0f });
+        for (int k = 0; k <= half; ++k)
+        {
+            const size_t u = size_t(k);
+            const float ms = 0.5f * (linMag[1][u] + (same ? linMag[2][u] : -linMag[2][u]));
+            const float v = ms * linMag[0][u] * linMag[left ? 3 : 4][u];
+            linWorkIn[u] = { v, 0.0f };
+            if (k > 0 && k < half)
+                linWorkIn[size_t(linFftSize - k)] = { v, 0.0f };
+        }
         linFFT.perform(linWorkIn.data(), linWorkOut.data(), true);
         linWorkIn.fill({ 0.0f, 0.0f });
         for (int n = 0; n < linFirLen; ++n)
         {
-            int srcIdx = (n - linHalfFir + linFftSize) & (linFftSize - 1);
-            float w = 0.5f * (1.0f - std::cos(2.0f * juce::MathConstants<float>::pi * float(n) / float(linFirLen - 1)));
-            linWorkIn[size_t(n)] = { linWorkOut[size_t(srcIdx)].real() * w, 0.0f };
+            const int src = (n - linHalfFir + linFftSize) & (linFftSize - 1);
+            const float win = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::twoPi * float(n) / float(linFirLen - 1));
+            linWorkIn[size_t(n)] = { linWorkOut[size_t(src)].real() * win, 0.0f };
         }
-        linFFT.perform(linWorkIn.data(), linKernelFreq[size_t(ch)].data(), false);
+        linFFT.perform(linWorkIn.data(), linKernelFreq[size_t(path)].data(), false);
     }
 }
 
@@ -330,7 +333,8 @@ void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBu
         const auto& detSrc = usingExternalSC ? *scBus : mainBus;
 
         float dynOffset = 0.0f;
-        bool isSpectralMode = (density > 1.0f && type == 0 && !usingExternalSC);
+        bool isSpectralMode = B.spec->load() > 0.5f && type <= 2;
+        juce::ignoreUnused(density);
         if (std::abs(dynRange) > 0.05f && !isSpectralMode)
         {
             auto* detW = detectorBuffer.getWritePointer(0);
@@ -357,25 +361,38 @@ void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBu
             }
 
             const float* detData = detectorBuffer.getReadPointer(0);
-            float env = envState[i];
+            float env = envState[size_t(i)], peakEnv = 0.0f;
+            const int holdTime = usingExternalSC ? lookLen : 0;
             for (int s = 0; s < numSamples; ++s)
             {
-                float rect = std::abs(detData[s]);
-                env = (rect > env) ? (env * atkC + rect * (1.0f - atkC))
-                                   : (env * relC + rect * (1.0f - relC));
+                const float rect = std::abs(detData[s]);
+                if (rect > env)
+                    env = env * atkC + rect * (1.0f - atkC);
+                if (rect >= env * 0.7f && rect > 1.0e-4f)
+                    holdLeft[size_t(i)] = holdTime; // aguanta hasta que sale el audio retrasado
+                else if (holdLeft[size_t(i)] > 0)
+                    --holdLeft[size_t(i)];
+                else if (rect < env)
+                    env = env * relC + rect * (1.0f - relC);
+                peakEnv = juce::jmax(peakEnv, env);
             }
-            envState[i] = env;
+            envState[size_t(i)] = env;
 
-            float envDb = juce::Decibels::gainToDecibels(env, -60.0f);
-            float baseThresh = usingExternalSC ? -48.0f : -30.0f;
-            float threshDb = baseThresh - (density * 0.18f);
-            float spanDb = usingExternalSC ? 14.0f : juce::jmax(10.0f, 24.0f - (density * 0.12f));
-            float over = juce::jlimit(0.0f, 1.0f, (envDb - threshDb) / spanDb);
-            dynOffset = dynRange * over;
+            const float envDb = juce::Decibels::gainToDecibels(peakEnv, -60.0f);
+            const float threshDb = usingExternalSC ? -48.0f : -34.0f;
+            const float spanDb = usingExternalSC ? 14.0f : 18.0f;
+            dynOffset = dynRange * juce::jlimit(0.0f, 1.0f, (envDb - threshDb) / spanDb);
+            if (usingExternalSC) // rampa de 1.5 ms: sin clic y lista antes del golpe
+            {
+                const float a = 1.0f - std::exp(-float(numSamples) / float(currentSampleRate * 0.0015));
+                dynSm[size_t(i)] += a * (dynOffset - dynSm[size_t(i)]);
+                dynOffset = dynSm[size_t(i)];
+            }
         }
         else
         {
-            envState[i] = 0.0f;
+            envState[size_t(i)] = 0.0f;
+            dynSm[size_t(i)] = 0.0f;
         }
 
         currentDynOffsetDb[i].store(dynOffset);
@@ -385,14 +402,28 @@ void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBu
         if (type == 3) modFreq = safeFreq * std::pow(2.0f, -dynOffset / 6.0f);
         if (type == 4) modFreq = safeFreq * std::pow(2.0f,  dynOffset / 6.0f);
 
-        const bool solo = soloBand.load() == i;
         for (int s = 0; s < numStages; ++s)
-        {
-            if (solo)
-                *filters[i][size_t(s)].state = juce::dsp::IIR::ArrayCoefficients<float>::makeBandPass(activeFilterSampleRate, safeFreq, juce::jmax(0.5f, q));
-            else
-                *filters[i][size_t(s)].state = makeStage(type, slopeIdx, s, activeFilterSampleRate, modFreq, q, totalGainDb);
-        }
+            *filters[i][size_t(s)].state = makeStage(type, slopeIdx, s, activeFilterSampleRate, modFreq, q, totalGainDb);
+    }
+}
+
+// Solo: se oye justo la zona que la banda toca (en cortes, lo que se esta quitando)
+void LoboEQ4AudioProcessor::processSolo(juce::dsp::ProcessContextReplacing<float>& ctx)
+{
+    using AC = juce::dsp::IIR::ArrayCoefficients<float>;
+    const int b = soloBand.load();
+    if (b < 0 || b >= numBands) return;
+    const auto& B = bp[size_t(b)];
+    const int type = int(B.type->load());
+    const float f = juce::jlimit(10.0f, float(activeFilterSampleRate) * 0.45f, B.freq->load());
+    const float q = juce::jmax(0.7f, B.q->load());
+    for (int s = 0; s < 2; ++s)
+    {
+        const float bw = s == 0 ? 0.5412f : 1.3066f;
+        if (type == 1 || type == 3)      *soloFilters[size_t(s)].state = AC::makeLowPass(activeFilterSampleRate, f, bw);
+        else if (type == 2 || type == 4) *soloFilters[size_t(s)].state = AC::makeHighPass(activeFilterSampleRate, f, bw);
+        else                             *soloFilters[size_t(s)].state = AC::makeBandPass(activeFilterSampleRate, f, q);
+        soloFilters[size_t(s)].process(ctx);
     }
 }
 
@@ -411,9 +442,9 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
     {
         const auto& B = bp[size_t(b)];
         needLook = needLook || (B.created->load() > 0.5f && B.bypassed->load() < 0.5f
-                                && B.sc->load() > 0.5f && std::abs(B.dyn->load()) > 0.05f);
+                                && B.sc->load() > 0.5f && getTotalNumInputChannels() > 2 && std::abs(B.dyn->load()) > 0.05f);
     }
-    const int wanted = needLook ? juce::jmin(lookSize - 1, int(currentSampleRate * 0.005)) : 0;
+    const int wanted = needLook ? juce::jmin(lookSize - 1, int(currentSampleRate * 0.010)) : 0;
     if (wanted != lookLen)
     {
         lookLen = wanted;
@@ -463,67 +494,47 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
     }
 
     bool anySpectralActive = false;
-    for (int b = 0; b < numBands; ++b)
-    {
-        const auto& B = bp[size_t(b)];
-        if (B.created->load() > 0.5f && B.bypassed->load() < 0.5f &&
-            static_cast<int>(B.type->load()) == 0 &&
-            B.density->load() > 1.0f && B.sc->load() < 0.5f && std::abs(B.dyn->load()) > 0.05f)
-        {
-            anySpectralActive = true;
-            break;
-        }
-    }
+    for (const auto& B : bp)
+        anySpectralActive = anySpectralActive || (B.created->load() > 0.5f && B.bypassed->load() < 0.5f && B.spec->load() > 0.5f
+                                                  && int(B.type->load()) <= 2 && std::abs(B.dyn->load()) > 0.05f);
 
     int phaseMode = static_cast<int>(pPhaseMode->load());
     int baseLat = (phaseMode == 2 ? (linHopSize + linHalfFir) : (phaseMode == 1 ? int(oversampler.getLatencyInSamples()) : 0));
-    setLatencySamples(baseLat + lookLen + (anySpectralActive ? (specFftSize - specHopSize) : 0));
+    setLatencySamples(baseLat + lookLen + (anySpectralActive ? specFftSize : 0));
 
     if (phaseMode == 2 && soloBand.load() < 0)
     {
         activeFilterSampleRate = currentSampleRate;
         updateFilters(mainBus, scPtr);
-        updateLinearPhaseKernels(false);
 
         auto* wL = mainBus.getWritePointer(0);
         auto* wR = isStereo ? mainBus.getWritePointer(1) : nullptr;
         for (int i = 0; i < totalSamples; ++i)
         {
-            float in0 = wL[i];
-            float in1 = wR ? wR[i] : in0;
-            if (linHasMS && wR)
-            {
-                float m = (in0 + in1) * 0.5f;
-                float s = (in0 - in1) * 0.5f;
-                in0 = m; in1 = s;
-            }
-            linInBuf[0][size_t(linBufPos)] = in0;
-            linInBuf[1][size_t(linBufPos)] = in1;
-
-            float o0 = linOutBuf[0][size_t(linBufPos)];
-            float o1 = linOutBuf[1][size_t(linBufPos)];
-            if (linHasMS && wR)
-            {
-                wL[i] = o0 + o1;
-                wR[i] = o0 - o1;
-            }
-            else
-            {
-                wL[i] = o0;
-                if (wR) wR[i] = o1;
-            }
+            const size_t at = size_t(linBufPos);
+            linInBuf[0][at] = wL[i];
+            linInBuf[1][at] = wR ? wR[i] : wL[i];
+            wL[i] = linOutBuf[0][at];
+            if (wR) wR[i] = linOutBuf[1][at];
 
             if (++linBufPos >= linHopSize)
             {
                 linBufPos = 0;
-                for (int c = 0; c < (wR ? 2 : 1); ++c)
+                updateLinearPhaseKernels(false);
+                auto forward = [&](int c, std::array<juce::dsp::Complex<float>, linFftSize>& dest)
                 {
                     linWorkIn.fill({ 0.0f, 0.0f });
                     for (int n = 0; n < linHopSize; ++n)
                         linWorkIn[size_t(n)] = { linInBuf[size_t(c)][size_t(n)], 0.0f };
-                    linFFT.perform(linWorkIn.data(), linWorkOut.data(), false);
+                    linFFT.perform(linWorkIn.data(), dest.data(), false);
+                };
+                forward(0, linSpecL);
+                forward(1, linSpecR);
+                for (int c = 0; c < 2; ++c)
+                {
                     for (int k = 0; k < linFftSize; ++k)
-                        linWorkOut[size_t(k)] *= linKernelFreq[size_t(c)][size_t(k)];
+                        linWorkOut[size_t(k)] = linSpecL[size_t(k)] * linKernelFreq[size_t(c * 2)][size_t(k)]
+                                              + linSpecR[size_t(k)] * linKernelFreq[size_t(c * 2 + 1)][size_t(k)];
                     linFFT.perform(linWorkOut.data(), linWorkIn.data(), true);
                     for (int n = 0; n < linHopSize; ++n)
                     {
@@ -544,7 +555,7 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         int solo = soloBand.load();
         if (solo >= 0 && solo < numBands)
         {
-            filters[solo][0].process(osCtx);
+            processSolo(osCtx);
         }
         else
         {
@@ -608,7 +619,7 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
             int solo = soloBand.load();
             if (solo >= 0 && solo < numBands)
             {
-                filters[solo][0].process(context);
+                processSolo(context);
             }
             else
             {
@@ -665,108 +676,26 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
     {
         auto* wL = mainBus.getWritePointer(0);
         auto* wR = isStereo ? mainBus.getWritePointer(1) : nullptr;
+        const bool haveSC = scPtr != nullptr;
+        const float* sL = haveSC ? scBus.getReadPointer(0) : nullptr;
+        const float* sR = haveSC ? scBus.getReadPointer(scBus.getNumChannels() > 1 ? 1 : 0) : nullptr;
         for (int i = 0; i < totalSamples; ++i)
         {
-            specInRing[0][size_t(specWritePos)] = wL[i];
-            if (wR) specInRing[1][size_t(specWritePos)] = wR[i];
-
-            wL[i] = specOutAccum[0][size_t(specWritePos)];
-            specOutAccum[0][size_t(specWritePos)] = 0.0f;
-            if (wR)
-            {
-                wR[i] = specOutAccum[1][size_t(specWritePos)];
-                specOutAccum[1][size_t(specWritePos)] = 0.0f;
-            }
+            const size_t at = size_t(specWritePos);
+            specInRing[0][at] = wL[i];
+            specInRing[1][at] = wR ? wR[i] : wL[i];
+            specInRing[2][at] = haveSC ? sL[i] : 0.0f;
+            specInRing[3][at] = haveSC ? sR[i] : 0.0f;
+            wL[i] = specOutAccum[0][at];
+            if (wR) wR[i] = specOutAccum[1][at];
+            specOutAccum[0][at] = 0.0f;
+            specOutAccum[1][at] = 0.0f;
 
             specWritePos = (specWritePos + 1) & (specFftSize - 1);
             if (++specHopCounter >= specHopSize)
             {
                 specHopCounter = 0;
-                struct ActiveSpec { int idx, place; float bf, dyn, thresh, aC, rC, bwOct; };
-                std::array<ActiveSpec, numBands> activeList {};
-                int numActiveSpec = 0;
-                float hopRate = float(currentSampleRate) / float(specHopSize);
-                for (int b = 0; b < numBands; ++b)
-                {
-                    for (int sl = 0; sl < numSpecSlices; ++sl)
-                        currentSpecSliceDb[size_t(b)][size_t(sl)].store(0.0f);
-                    const auto& B = bp[size_t(b)];
-                    if (B.created->load() < 0.5f || B.bypassed->load() > 0.5f) continue;
-                    if (static_cast<int>(B.type->load()) != 0) continue;
-                    float dynR = B.dyn->load();
-                    float dens = B.density->load();
-                    if (std::abs(dynR) <= 0.05f || dens <= 1.0f || (B.sc->load() > 0.5f && scPtr != nullptr)) continue;
-                    ActiveSpec a;
-                    a.idx = b;
-                    a.place = static_cast<int>(B.placement->load());
-                    a.bf = juce::jmax(10.0f, B.freq->load());
-                    a.dyn = dynR;
-                    a.thresh = -36.0f - (dens * 0.22f);
-                    a.aC = std::exp(-1.0f / juce::jmax(1.0f, hopRate * B.atk->load() * 0.001f));
-                    a.rC = std::exp(-1.0f / juce::jmax(1.0f, hopRate * B.rel->load() * 0.001f));
-                    a.bwOct = 1.4f / juce::jmax(0.25f, B.q->load());
-                    activeList[size_t(numActiveSpec++)] = a;
-                }
-
-                for (int c = 0; c < (wR ? 2 : 1); ++c)
-                {
-                    for (int n = 0; n < specFftSize; ++n)
-                    {
-                        int rIdx = (specWritePos + n) & (specFftSize - 1);
-                        specWorkIn[size_t(n)] = { specInRing[size_t(c)][size_t(rIdx)] * specHann[size_t(n)], 0.0f };
-                    }
-                    specFFT.perform(specWorkIn.data(), specWorkOut.data(), false);
-
-                    for (int k = 1; k < specFftSize / 2; ++k)
-                    {
-                        float freq = float(k) * float(currentSampleRate) / float(specFftSize);
-                        float binMag = std::abs(specWorkOut[size_t(k)]) * 2.0f / float(specFftSize);
-                        float totalBinDb = 0.0f;
-
-                        for (int ai = 0; ai < numActiveSpec; ++ai)
-                        {
-                            const auto& A = activeList[size_t(ai)];
-                            if ((c == 0 && A.place == 4) || (c == 1 && A.place == 3)) continue;
-
-                            float octDist = std::log2(juce::jmax(10.0f, freq) / A.bf);
-                            float normHalf = octDist / (A.bwOct * 0.5f);
-                            if (std::abs(normHalf) > 2.8f) continue;
-                            float weight = std::exp(-0.5f * normHalf * normHalf);
-                            if (weight < 0.02f) continue;
-
-                            float& env = specEnv[size_t(A.idx)][size_t(k)];
-                            if (c == 0)
-                                env = (binMag > env) ? (env * A.aC + binMag * (1.0f - A.aC)) : (env * A.rC + binMag * (1.0f - A.rC));
-
-                            float envDb = juce::Decibels::gainToDecibels(env, -80.0f);
-                            float over = juce::jlimit(0.0f, 1.0f, (envDb - A.thresh) / 18.0f);
-                            float binGainDb = A.dyn * over * weight;
-                            totalBinDb += binGainDb;
-
-                            if (c == 0)
-                            {
-                                int sl = juce::jlimit(0, numSpecSlices - 1, int(((octDist / A.bwOct) + 0.5f) * float(numSpecSlices)));
-                                float prev = currentSpecSliceDb[size_t(A.idx)][size_t(sl)].load();
-                                if (std::abs(binGainDb) > std::abs(prev))
-                                    currentSpecSliceDb[size_t(A.idx)][size_t(sl)].store(binGainDb);
-                            }
-                        }
-
-                        if (std::abs(totalBinDb) > 0.01f)
-                        {
-                            float gLin = juce::Decibels::decibelsToGain(juce::jlimit(-30.0f, 30.0f, totalBinDb));
-                            specWorkOut[size_t(k)] *= gLin;
-                            specWorkOut[size_t(specFftSize - k)] *= gLin;
-                        }
-                    }
-
-                    specFFT.perform(specWorkOut.data(), specWorkIn.data(), true);
-                    for (int n = 0; n < specFftSize; ++n)
-                    {
-                        int wIdx = (specWritePos + n) & (specFftSize - 1);
-                        specOutAccum[size_t(c)][size_t(wIdx)] += specWorkIn[size_t(n)].real() * specHann[size_t(n)] * (2.0f / 3.0f);
-                    }
-                }
+                processSpectralFrame(isStereo, haveSC);
             }
         }
     }
@@ -829,4 +758,124 @@ juce::AudioProcessorEditor* LoboEQ4AudioProcessor::createEditor()
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
     return new LoboEQ4AudioProcessor();
+}
+
+// Dinamica espectral: cada frecuencia de la banda se compara con su entorno y
+// solo se atenua (o realza) lo que sobresale. Density baja = solo resonancias.
+void LoboEQ4AudioProcessor::processSpectralFrame(bool stereo, bool haveSC)
+{
+    for (int c = 0; c < 4; ++c)
+    {
+        for (int n = 0; n < specFftSize; ++n)
+            specWorkIn[size_t(n)] = { specInRing[size_t(c)][size_t((specWritePos + n) & (specFftSize - 1))] * specHann[size_t(n)], 0.0f };
+        specFFT.perform(specWorkIn.data(), specData[size_t(c)].data(), false);
+    }
+    for (auto& g : specGainDb) g.fill(0.0f);
+
+    const float hopRate = float(currentSampleRate) / float(specHopSize);
+    const float binHz = float(currentSampleRate) / float(specFftSize);
+
+    for (int b = 0; b < numBands; ++b)
+    {
+        for (auto& v : currentSpecSliceDb[size_t(b)]) v.store(0.0f, std::memory_order_relaxed);
+        const auto& B = bp[size_t(b)];
+        const int type = int(B.type->load()), place = juce::jlimit(0, 4, int(B.placement->load()));
+        const float range = B.dyn->load();
+        if (B.created->load() < 0.5f || B.bypassed->load() > 0.5f || B.spec->load() < 0.5f
+            || type > 2 || std::abs(range) <= 0.05f) continue;
+
+        // forma de la banda (0..1), solo se recalcula si cambia
+        const std::array<float, 4> key { B.freq->load(), B.q->load(), float(type), B.slope->load() };
+        auto& shape = specShape[size_t(b)];
+        if (key != specShapeKey[size_t(b)])
+        {
+            specShapeKey[size_t(b)] = key;
+            shape.fill(0.0f);
+            std::array<double, specBins> mag;
+            mag.fill(1.0);
+            for (int s = 0; s < slopeIndexToStages(int(key[3])); ++s)
+            {
+                const auto c = makeStage(type, int(key[3]), s, currentSampleRate, key[0], key[1], 12.0f);
+                for (int k = 0; k < specBins; ++k)
+                {
+                    const std::complex<double> z1 = std::polar(1.0, -juce::MathConstants<double>::twoPi * k / specFftSize), z2 = z1 * z1;
+                    mag[size_t(k)] *= std::abs(double(c[0]) + double(c[1]) * z1 + double(c[2]) * z2)
+                                    / std::abs(double(c[3]) + double(c[4]) * z1 + double(c[5]) * z2);
+                }
+            }
+            for (int k = 0; k < specBins; ++k)
+                shape[size_t(k)] = juce::jlimit(0.0f, 1.0f, float(20.0 * std::log10(mag[size_t(k)]) / 12.0));
+        }
+
+        // nivel de la senal que manda (propia o sidechain) segun la colocacion
+        const bool useSC = B.sc->load() > 0.5f && haveSC;
+        const auto& L = specData[useSC ? 2 : 0];
+        const auto& Rr = specData[useSC ? 3 : 1];
+        const float aC = std::exp(-1.0f / juce::jmax(0.01f, hopRate * B.atk->load() * 0.001f));
+        const float rC = std::exp(-1.0f / juce::jmax(0.01f, hopRate * B.rel->load() * 0.001f));
+        auto& env = specEnv[size_t(b)];
+        for (int k = 0; k < specBins; ++k)
+        {
+            const auto l = L[size_t(k)], r = Rr[size_t(k)];
+            float m;
+            if (place == 1)      m = std::abs(l + r) * 0.5f;
+            else if (place == 2) m = std::abs(l - r) * 0.5f;
+            else if (place == 3) m = std::abs(l);
+            else if (place == 4) m = std::abs(r);
+            else                 m = juce::jmax(std::abs(l), std::abs(r));
+            m *= 4.0f / float(specFftSize);
+            float& e = env[size_t(k)];
+            e = m > e ? e * aC + m * (1.0f - aC) : e * rC + m * (1.0f - rC);
+            specLevel[size_t(k)] = juce::Decibels::gainToDecibels(e, -100.0f);
+        }
+        specCum[0] = 0.0f;
+        for (int k = 0; k < specBins; ++k)
+            specCum[size_t(k) + 1] = specCum[size_t(k)] + juce::jmax(-80.0f, specLevel[size_t(k)]);
+
+        const float d = B.density->load() * 0.01f;
+        const float margin = 12.0f - 16.0f * d; // dB por encima del entorno
+        auto& out = specGainDb[size_t(place)];
+        std::array<float, specBins> g {};
+        for (int k = 1; k < specBins - 1; ++k)
+        {
+            if (shape[size_t(k)] < 0.02f || specLevel[size_t(k)] < -72.0f) continue;
+            const int lo = juce::jmax(0, int(float(k) * 0.6f) - 3), hi = juce::jmin(specBins - 1, int(float(k) * 1.65f) + 3);
+            const float around = (specCum[size_t(hi) + 1] - specCum[size_t(lo)]) / float(hi - lo + 1);
+            const float amount = juce::jlimit(0.0f, 1.0f, (specLevel[size_t(k)] - around - margin) / 9.0f);
+            g[size_t(k)] = range * amount * shape[size_t(k)];
+        }
+        for (int k = 1; k < specBins - 1; ++k)
+            out[size_t(k)] += 0.25f * g[size_t(k - 1)] + 0.5f * g[size_t(k)] + 0.25f * g[size_t(k + 1)];
+
+        for (int s = 0; s < numSpecSlices; ++s)
+        {
+            const float f = 20.0f * std::pow(1000.0f, float(s) / float(numSpecSlices - 1));
+            const int k = juce::jlimit(1, specBins - 2, juce::roundToInt(f / binHz));
+            currentSpecSliceDb[size_t(b)][size_t(s)].store(g[size_t(k)], std::memory_order_relaxed);
+        }
+    }
+
+    auto gain = [](float db) { return juce::Decibels::decibelsToGain(juce::jlimit(-30.0f, 30.0f, db)); };
+    for (int k = 0; k < specBins; ++k)
+    {
+        const size_t u = size_t(k);
+        auto l = specData[0][u], r = specData[1][u];
+        const auto m = (l + r) * (0.5f * gain(specGainDb[1][u])), s = (l - r) * (0.5f * gain(specGainDb[2][u]));
+        const float st = gain(specGainDb[0][u]);
+        l = (m + s) * (st * gain(specGainDb[3][u]));
+        r = (m - s) * (st * gain(specGainDb[4][u]));
+        specData[0][u] = l;
+        specData[1][u] = r;
+        if (k > 0 && k < specFftSize / 2)
+        {
+            specData[0][size_t(specFftSize - k)] = std::conj(l);
+            specData[1][size_t(specFftSize - k)] = std::conj(r);
+        }
+    }
+    for (int c = 0; c < (stereo ? 2 : 1); ++c)
+    {
+        specFFT.perform(specData[size_t(c)].data(), specWorkIn.data(), true);
+        for (int n = 0; n < specFftSize; ++n)
+            specOutAccum[size_t(c)][size_t((specWritePos + n) & (specFftSize - 1))] += specWorkIn[size_t(n)].real() * specHann[size_t(n)] * (2.0f / 3.0f);
+    }
 }

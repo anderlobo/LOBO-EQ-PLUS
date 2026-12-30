@@ -64,8 +64,7 @@ private:
     static int pointIndex(float f) { return juce::jlimit(0, numPoints - 1, juce::roundToInt(std::log(f / 10.0f) / std::log(2000.0f) * float(numPoints - 1))); }
     std::unique_ptr<juce::dsp::FFT> anFft;
     std::vector<float> anWork;
-    std::vector<double> anCum;
-    juce::uint32 lastPre = 0, lastPost = 0, lastSc = 0;
+        juce::uint32 lastPre = 0, lastPost = 0, lastSc = 0;
     float refinePeak(float approx);
     void updateTrace(const LoboEQ4AudioProcessor::AnalyzerRing&, juce::uint32& last, Trace&, float dt, float floorDb);
 
@@ -114,6 +113,11 @@ private:
     juce::TextButton soloBandBtn { "S" }, deleteBandBtn { "X" };
     juce::TextButton dynToggleBtn { "Dyn" };
     juce::TextButton splitBandBtn { "Split" };
+    juce::TextButton prevBandBtn { "<" }, nextBandBtn { ">" }, specBandBtn { "Spectral" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> specAtt;
+    bool sizeReady = false;
+    void stepBand(int direction);
+    float scaleY(float db, float floorDb) const { return juce::jmap(db, floorDb, 0.0f, float(getHeight() - 38), 70.0f); }
 
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> freqAtt, gainAtt, qAtt, dynAtt, atkAtt, relAtt, densityAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> typeAtt, slopeAtt, placementAtt;

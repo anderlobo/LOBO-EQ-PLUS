@@ -38,15 +38,16 @@ public:
     static constexpr int fftSize  = 1 << fftOrder;
     static constexpr int lowFftOrder = 14;
     static constexpr int lowFftSize  = 1 << lowFftOrder;
-    static constexpr int linFftOrder = 11;
+    static constexpr int linFftOrder = 13;
     static constexpr int linFftSize  = 1 << linFftOrder;
     static constexpr int linHopSize  = linFftSize / 2;
-    static constexpr int linHalfFir  = 512;
+    static constexpr int linHalfFir  = 2048;
     static constexpr int linFirLen   = linHalfFir * 2 + 1;
-    static constexpr int specFftOrder = 10;
+    static constexpr int specFftOrder = 11;
     static constexpr int specFftSize  = 1 << specFftOrder;
     static constexpr int specHopSize  = specFftSize / 4;
-    static constexpr int numSpecSlices = 16;
+    static constexpr int numSpecSlices = 96;
+    static constexpr int specBins = specFftSize / 2 + 1;
 
     static int slopeIndexToStages(int idx);
     static std::array<float, 6> makeStage(int type, int slopeIdx, int stage, double sr, float freq, float q, float gainDb);
@@ -88,6 +89,11 @@ public:
         }
     };
     std::array<float, numBands> smF {}, smG {}, smQ {};
+    std::array<float, numBands> dynSm {};
+    std::array<int, numBands> holdLeft {};
+    std::array<juce::dsp::ProcessorDuplicator<juce::dsp::IIR::Filter<float>,
+        juce::dsp::IIR::Coefficients<float>>, 2> soloFilters;
+    void processSolo(juce::dsp::ProcessContextReplacing<float>& ctx);
     static constexpr int lookSize = 4096;
     std::array<std::array<float, lookSize>, 2> lookBuf {};
     int lookPos = 0, lookLen = 0;
@@ -118,11 +124,11 @@ private:
 
 
     juce::dsp::FFT linFFT { linFftOrder };
-    std::array<std::array<juce::dsp::Complex<float>, linFftSize>, 2> linKernelFreq {};
+    std::array<std::array<juce::dsp::Complex<float>, linFftSize>, 4> linKernelFreq {}; // LL, LR, RL, RR
     std::array<std::array<float, linHopSize>, 2> linInBuf {}, linOutBuf {}, linOverlap {};
-    std::array<juce::dsp::Complex<float>, linFftSize> linWorkIn {}, linWorkOut {};
+    std::array<juce::dsp::Complex<float>, linFftSize> linWorkIn {}, linWorkOut {}, linSpecL {}, linSpecR {};
+    std::array<std::array<float, linFftSize / 2 + 1>, 5> linMag {}; // estereo, mid, side, left, right
     int linBufPos = 0;
-    bool linHasMS = false;
     bool linKernelDirty = true;
     struct BandParamPtrs
     {
@@ -139,6 +145,7 @@ private:
         std::atomic<float>* type = nullptr;
         std::atomic<float>* slope = nullptr;
         std::atomic<float>* placement = nullptr;
+        std::atomic<float>* spec = nullptr;
     };
     std::array<BandParamPtrs, numBands> bp {};
     std::atomic<float>* pGlobalBypass = nullptr;
@@ -151,9 +158,16 @@ private:
 
     juce::dsp::FFT specFFT { specFftOrder };
     std::array<float, specFftSize> specHann {};
-    std::array<std::array<float, specFftSize>, 2> specInRing {}, specOutAccum {};
-    std::array<std::array<float, specFftSize / 2 + 1>, numBands> specEnv {};
-    std::array<juce::dsp::Complex<float>, specFftSize> specWorkIn {}, specWorkOut {};
+    std::array<std::array<float, specFftSize>, 4> specInRing {}; // L, R, sidechain L, sidechain R
+    std::array<std::array<float, specFftSize>, 2> specOutAccum {};
+    std::array<std::array<float, specBins>, numBands> specEnv {}, specShape {};
+    std::array<std::array<float, 4>, numBands> specShapeKey {};
+    std::array<std::array<juce::dsp::Complex<float>, specFftSize>, 4> specData {};
+    std::array<std::array<float, specBins>, 5> specGainDb {};
+    std::array<float, specBins> specLevel {};
+    std::array<float, specBins + 1> specCum {};
+    std::array<juce::dsp::Complex<float>, specFftSize> specWorkIn {};
+    void processSpectralFrame(bool stereo, bool haveSC);
     int specWritePos = 0, specHopCounter = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LoboEQ4AudioProcessor)

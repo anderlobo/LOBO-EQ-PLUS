@@ -2,7 +2,7 @@ name: Build LOBO EQ4 Windows VST3
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, mejoras ]
   workflow_dispatch:
 
 jobs:
