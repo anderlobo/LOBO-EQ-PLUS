@@ -781,8 +781,8 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
     outGainSmoothed.setTargetValue(targetOutGain);
     outGainSmoothed.applyGain(mainBus, totalSamples);
 
-    outPeakL.store(mainBus.getMagnitude(0, 0, totalSamples));
-    outPeakR.store(isStereo ? mainBus.getMagnitude(1, 0, totalSamples) : outPeakL.load());
+    outPeakL.store(juce::jmax(outPeakL.load(), mainBus.getMagnitude(0, 0, totalSamples)));
+    outPeakR.store(juce::jmax(outPeakR.load(), mainBus.getMagnitude(isStereo ? 1 : 0, 0, totalSamples)));
 
     const auto* chL = mainBus.getReadPointer(0);
     const auto* chR = isStereo ? mainBus.getReadPointer(1) : chL;

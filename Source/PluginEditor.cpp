@@ -245,7 +245,7 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
     addAndMakeVisible(splitBandBtn);
 
     specResBox.addItemList({ "Low", "Medium", "Maximum" }, 1);
-    specResBox.setSelectedId(3, juce::dontSendNotification);
+    specResBox.setSelectedId(2, juce::dontSendNotification);
     addChildComponent(specResBox);
 
     specSpeedBox.addItemList({ "Slow", "Medium", "Fast" }, 1);
@@ -405,11 +405,11 @@ void LoboEQ4AudioProcessorEditor::updateTrace(const LoboEQ4AudioProcessor::Analy
         return anCum[size_t(k)] + (anCum[size_t(k) + 1] - anCum[size_t(k)]) * (x - k);
     };
     const int res = specResBox.getSelectedId();
-    const double oct = res == 1 ? 1.0 / 6.0 : (res == 2 ? 1.0 / 12.0 : 1.0 / 24.0);
+    const double oct = res == 1 ? 1.0 / 6.0 : (res == 2 ? 1.0 / 9.0 : 1.0 / 24.0);
     const double rel = std::pow(2.0, oct * 0.5) - std::pow(2.0, -oct * 0.5);
     const int speed = specSpeedBox.getSelectedId();
     const float fall = (speed == 1 ? 12.0f : (speed == 3 ? 60.0f : 30.0f)) * dt / -floorDb;
-    const float rise = 1.0f - std::exp(-dt / 0.015f);
+    const float rise = 1.0f - std::exp(-dt / 0.04f);
     const float tilt = float(specTiltSlider.getValue());
 
     for (int i = 0; i < numPoints; ++i)
@@ -431,8 +431,9 @@ void LoboEQ4AudioProcessorEditor::timerCallback()
     float dt = (lastTimerMs > 0.0) ? juce::jlimit(0.001f, 0.1f, float((nowMs - lastTimerMs) * 0.001)) : (1.0f / 60.0f);
     lastTimerMs = nowMs;
 
-    float rawL = juce::jlimit(0.0f, 1.5f, audioProcessor.outPeakL.load());
-    float rawR = juce::jlimit(0.0f, 1.5f, audioProcessor.outPeakR.load());
+    float rawL = juce::jlimit(0.0f, 4.0f, audioProcessor.outPeakL.exchange(0.0f));
+    float rawR = juce::jlimit(0.0f, 4.0f, audioProcessor.outPeakR.exchange(0.0f));
+    peakMax = juce::jmax(peakMax, rawL, rawR);
     float meterRel = std::exp(-dt / 0.35f);
     meterL = (rawL > meterL) ? rawL : meterL * meterRel;
     meterR = (rawR > meterR) ? rawR : meterR * meterRel;
@@ -571,22 +572,22 @@ void LoboEQ4AudioProcessorEditor::drawGrid(juce::Graphics& g, juce::Rectangle<fl
     for (int db = -int(viewRangeDb); db <= int(viewRangeDb); db += step)
     {
         float y = dbToY(float(db), area);
-        g.setColour(db == 0 ? juce::Colour(0xffeab308).withAlpha(0.75f) : juce::Colours::white.withAlpha(0.05f));
-        g.drawHorizontalLine(int(y), area.getX(), area.getRight());
+        g.setColour(db == 0 ? juce::Colour(0xffeab308).withAlpha(0.95f) : juce::Colours::white.withAlpha(0.05f));
+        g.fillRect(area.getX(), y - (db == 0 ? 1.0f : 0.0f), area.getWidth(), db == 0 ? 2.0f : 1.0f);
         if (db != 0)
         {
             g.setColour(juce::Colour(0xffd97706).withAlpha(0.8f));
             g.setFont(juce::FontOptions(10.0f));
-            g.drawText((db > 0 ? "+" : "") + juce::String(db), int(area.getRight() - 32), int(y - 7), 28, 14, juce::Justification::right);
+            g.drawText((db > 0 ? "+" : "") + juce::String(db), int(area.getRight() - 58), int(y - 7), 28, 14, juce::Justification::right);
         }
     }
 
-    rangeBadgeRect = { area.getRight() - 48.0f, area.getY() + 6.0f, 44.0f, 18.0f };
+    rangeBadgeRect = { area.getRight() - 48.0f, area.getY() + 1.0f, 44.0f, 16.0f };
     g.setColour(juce::Colour(0xff232630));
     g.fillRoundedRectangle(rangeBadgeRect, 4.0f);
     g.setColour(juce::Colour(0xfff59e0b));
     g.setFont(juce::FontOptions(10.5f, juce::Font::bold));
-    g.drawText(juce::String(int(viewRangeDb)) + " dB", int(rangeBadgeRect.getX()), int(rangeBadgeRect.getY()), 44, 18, juce::Justification::centred);
+    g.drawText(juce::String(int(viewRangeDb)) + " dB", int(rangeBadgeRect.getX()), int(rangeBadgeRect.getY()), 44, 16, juce::Justification::centred);
 }
 
 void LoboEQ4AudioProcessorEditor::drawSpectrum(juce::Graphics& g, juce::Rectangle<float> area)
@@ -600,20 +601,22 @@ void LoboEQ4AudioProcessorEditor::drawSpectrum(juce::Graphics& g, juce::Rectangl
         for (int i = 0; i < numPoints; ++i)
         {
             const float x = freqToX(pointFreq(i), area);
-            const float y = juce::jmap(data[size_t(i)], 0.0f, 1.0f, area.getBottom(), area.getY());
+            const float y = juce::jmap(data[size_t(i)], 0.0f, 1.0f, area.getBottom() + 4.0f, area.getY());
             if (i == 0) strokePath.startNewSubPath(x, y);
             else        strokePath.lineTo(x, y);
         }
+        juce::Graphics::ScopedSaveState clipState(g);
+        g.reduceClipRegion(area.getSmallestIntegerContainer());
         juce::Path fillPath(strokePath);
         fillPath.lineTo(area.getRight(), area.getBottom());
         fillPath.lineTo(area.getX(), area.getBottom());
         fillPath.closeSubPath();
 
         g.setGradientFill(juce::ColourGradient(fillCol, area.getX(), area.getY(),
-                                               fillCol.withAlpha(0.02f), area.getX(), area.getBottom(), false));
+                                               fillCol.withAlpha(0.0f), area.getX(), area.getBottom(), false));
         g.fillPath(fillPath);
         g.setColour(strokeCol);
-        g.strokePath(strokePath, juce::PathStrokeType(1.2f, juce::PathStrokeType::curved));
+        g.strokePath(strokePath, juce::PathStrokeType(1.0f, juce::PathStrokeType::curved));
     };
 
     if (specSC)   buildAndDraw(scScopeData, juce::Colour(0x36ef4444), juce::Colour(0x88ef4444));
@@ -633,8 +636,8 @@ void LoboEQ4AudioProcessorEditor::drawSpectrum(juce::Graphics& g, juce::Rectangl
             }
         }
     }
-    if (specPre)  buildAndDraw(preScopeData, juce::Colours::white.withAlpha(0.06f), juce::Colours::white.withAlpha(0.18f));
-    if (specPost) buildAndDraw(scopeData, juce::Colours::white.withAlpha(0.16f), juce::Colours::white.withAlpha(0.50f));
+    if (specPre)  buildAndDraw(preScopeData, juce::Colours::white.withAlpha(0.03f), juce::Colours::white.withAlpha(0.10f));
+    if (specPost) buildAndDraw(scopeData, juce::Colours::white.withAlpha(0.11f), juce::Colours::white.withAlpha(0.32f));
     if (grabActive)
     {
         buildAndDraw(grabScopeData, juce::Colour(0x22facc15), juce::Colour(0xddeab308));
@@ -658,6 +661,10 @@ void LoboEQ4AudioProcessorEditor::drawSpectrum(juce::Graphics& g, juce::Rectangl
 
 void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangle<float> area)
 {
+    juce::Graphics::ScopedSaveState clipState(g);
+    g.reduceClipRegion(area.getSmallestIntegerContainer());
+    // las curvas salen de la pantalla en lugar de quedarse pegadas abajo
+    auto curveY = [&](float db) { return juce::jmap(db, -viewRangeDb, viewRangeDb, area.getBottom() - 28.0f, area.getY() + 24.0f); };
     double sr = audioProcessor.getCurrentSampleRate();
     int numPts = int(area.getWidth() / 3.0f) + 2;
     std::vector<float> totalDb(size_t(numPts), 0.0f);
@@ -750,13 +757,13 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
                 magD = cLoD->getMagnitudeForFrequency(f, sr) * cHiD->getMagnitudeForFrequency(f, sr);
             }
 
-            float dbS = juce::Decibels::gainToDecibels(float(magS), -viewRangeDb);
-            float dbD = juce::Decibels::gainToDecibels(float(magD), -viewRangeDb);
+            float dbS = juce::Decibels::gainToDecibels(float(magS), -200.0f);
+            float dbD = juce::Decibels::gainToDecibels(float(magD), -200.0f);
             if (!bypassed) totalDb[size_t(idx)] += dbD;
 
             float x = area.getX() + px;
-            float yS = dbToY(dbS, area);
-            float yD = dbToY(dbD, area);
+            float yS = curveY(dbS);
+            float yD = curveY(dbD);
             if (idx == 0) { curve.startNewSubPath(x, yS); fillPath.startNewSubPath(x, yS); dynFillPath.startNewSubPath(x, yD); }
             else          { curve.lineTo(x, yS);          fillPath.lineTo(x, yS);          dynFillPath.lineTo(x, yD); }
         }
@@ -775,8 +782,8 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
             {
                 float px = float(idx * 3);
                 float f = xToFreq(area.getX() + px, area);
-                float dbSolo = juce::Decibels::gainToDecibels(float(soloCoeff->getMagnitudeForFrequency(f, sr)), -viewRangeDb);
-                float ySolo = dbToY(dbSolo, area);
+                float dbSolo = juce::Decibels::gainToDecibels(float(soloCoeff->getMagnitudeForFrequency(f, sr)), -200.0f);
+                float ySolo = curveY(dbSolo);
                 if (idx == 0) soloShadow.startNewSubPath(area.getX() + px, ySolo);
                 else          soloShadow.lineTo(area.getX() + px, ySolo);
             }
@@ -856,7 +863,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         for (int idx = 0; idx < numPts; ++idx)
         {
             float px = float(idx * 3);
-            float y = dbToY(totalDb[size_t(idx)], area);
+            float y = curveY(totalDb[size_t(idx)]);
             if (idx == 0) masterCurve.startNewSubPath(area.getX() + px, y);
             else          masterCurve.lineTo(area.getX() + px, y);
         }
@@ -920,66 +927,42 @@ void LoboEQ4AudioProcessorEditor::drawNodeMiniPill(juce::Graphics& g, juce::Rect
 
 void LoboEQ4AudioProcessorEditor::drawMeters(juce::Graphics& g, juce::Rectangle<float> area)
 {
-    g.setColour(juce::Colour(0xff0b0c10));
-    g.fillRoundedRectangle(area, 2.0f);
+    const float top = area.getY(), bottom = area.getBottom();
+    auto dbY = [&](float db) { return juce::jmap(juce::jlimit(-60.0f, 3.0f, db), -60.0f, 3.0f, bottom, top); };
 
-    const std::array<float, 6> ticks { 0.0f, -10.0f, -20.0f, -30.0f, -40.0f, -60.0f };
-    g.setColour(juce::Colour(0xff6b7280));
     g.setFont(juce::FontOptions(9.0f));
-    for (float t : ticks)
+    g.setColour(juce::Colour(0xff6b7280));
+    for (int t = 0; t >= -60; t -= 10)
+        g.drawText(juce::String(t), int(area.getX() - 24), int(dbY(float(t)) - 6), 20, 12, juce::Justification::right);
+
+    auto drawBar = [&](float level, float& hold, int& timer, float x)
     {
-        float norm = juce::jmap(t, -70.0f, 3.0f, 0.0f, 1.0f);
-        float y = (area.getBottom() - 18.0f) - norm * (area.getHeight() - 22.0f);
-        g.drawText(juce::String(int(t)), int(area.getX() - 24), int(y - 6), 20, 12, juce::Justification::right);
-    }
+        if (level >= hold) { hold = level; timer = 90; }
+        else if (timer > 0) --timer;
+        else hold *= 0.97f;
 
-    static float holdL = 0.0f, holdR = 0.0f;
-    static int holdTimerL = 0, holdTimerR = 0;
-    if (meterL >= holdL) { holdL = meterL; holdTimerL = 120; }
-    else if (holdTimerL > 0) --holdTimerL;
-    else holdL *= 0.96f;
-
-    if (meterR >= holdR) { holdR = meterR; holdTimerR = 120; }
-    else if (holdTimerR > 0) --holdTimerR;
-    else holdR *= 0.96f;
-
-    static float topHold = 0.0f;
-    float curMax = juce::jmax(meterL, meterR);
-    topHold = (curMax > topHold) ? curMax : topHold * 0.992f;
-    float topDb = juce::Decibels::gainToDecibels(topHold, -96.0f);
-    juce::String topText = (topDb <= -90.0f) ? "-inf" : juce::String(topDb, 1);
-    g.setColour(topDb > -0.1f ? juce::Colour(0xffef4444) : juce::Colour(0xffd1d5db));
-    g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
-    g.drawText(topText, int(area.getX() - 8), int(area.getY() - 14), int(area.getWidth() + 16), 12, juce::Justification::centred);
-
-    auto drawBar = [&](float level, float hold, float x)
-    {
-        float db = juce::Decibels::gainToDecibels(level, -70.0f);
-        float norm = juce::jlimit(0.0f, 1.0f, juce::jmap(db, -70.0f, 3.0f, 0.0f, 1.0f));
-        float h = norm * (area.getHeight() - 22.0f);
-        float topY = (area.getBottom() - 18.0f) - h;
-
-        juce::ColourGradient grad(juce::Colour(0xffef4444), x, area.getY() + 4.0f,
-                                  juce::Colour(0xff22c55e), x, area.getBottom() - 18.0f, false);
-        grad.addColour(0.25, juce::Colour(0xffeab308));
+        g.setColour(juce::Colour(0xff0b0c10));
+        g.fillRect(x, top, 8.0f, bottom - top);
+        juce::ColourGradient grad(juce::Colour(0xffef4444), x, top, juce::Colour(0xff15803d), x, bottom, false);
+        grad.addColour(0.12, juce::Colour(0xffeab308));
+        grad.addColour(0.45, juce::Colour(0xff84cc16));
         g.setGradientFill(grad);
-        g.fillRect(x, topY, 3.0f, h);
-
-        float hDb = juce::Decibels::gainToDecibels(hold, -70.0f);
-        float hNorm = juce::jlimit(0.0f, 1.0f, juce::jmap(hDb, -70.0f, 3.0f, 0.0f, 1.0f));
-        if (hNorm > 0.01f)
+        const float y = dbY(juce::Decibels::gainToDecibels(level, -60.0f));
+        g.fillRect(x, y, 8.0f, bottom - y);
+        if (hold > 0.001f)
         {
-            float holdY = (area.getBottom() - 18.0f) - hNorm * (area.getHeight() - 22.0f);
-            g.setColour(juce::Colours::white.withAlpha(0.9f));
-            g.fillRect(x, holdY, 3.0f, 2.0f);
+            g.setColour(juce::Colour(0xfffacc15));
+            g.fillRect(x, dbY(juce::Decibels::gainToDecibels(hold, -60.0f)), 8.0f, 2.0f);
         }
     };
-    drawBar(meterL, holdL, area.getX() + 5.0f);
-    drawBar(meterR, holdR, area.getX() + 10.0f);
+    drawBar(meterL, holdL, holdTimerL, area.getX() + 1.0f);
+    drawBar(meterR, holdR, holdTimerR, area.getX() + 11.0f);
 
-    juce::String dbText = (displayMeterDb <= -90.0f) ? "-inf" : juce::String(displayMeterDb, 1);
-    g.setColour(juce::Colour(0xff9ca3af));
-    g.drawText(dbText, int(area.getX() - 6), int(area.getBottom() - 14), int(area.getWidth() + 12), 14, juce::Justification::centred);
+    const float maxDb = juce::Decibels::gainToDecibels(peakMax, -96.0f);
+    g.setColour(maxDb > 0.0f ? juce::Colour(0xffef4444) : juce::Colour(0xffd1d5db));
+    g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
+    g.drawText(maxDb <= -90.0f ? juce::String("-inf") : (maxDb > 0.0f ? "+" : "") + juce::String(maxDb, 1),
+               int(area.getX() - 10), int(top - 14), int(area.getWidth() + 18), 12, juce::Justification::centred);
 }
 
 void LoboEQ4AudioProcessorEditor::paint(juce::Graphics& g)
@@ -1160,6 +1143,13 @@ void LoboEQ4AudioProcessorEditor::resized()
 
 void LoboEQ4AudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
 {
+    if (e.position.x > float(getWidth() - 40) && e.position.y > 38.0f && e.position.y < float(getHeight() - 34))
+    {
+        peakMax = 0.0f; // clic en el medidor reinicia el pico maximo
+        repaint();
+        return;
+    }
+
     if (powerBtnRect.contains(e.position))
     {
         if (auto* p = audioProcessor.apvts.getParameter("global_bypass"))

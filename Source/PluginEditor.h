@@ -53,6 +53,8 @@ private:
 
     static constexpr int numPoints = 640;
     using Trace = std::array<float, numPoints>;
+    float holdL = 0.0f, holdR = 0.0f, peakMax = 0.0f;
+    int holdTimerL = 0, holdTimerR = 0;
     Trace scopeData {}, preScopeData {}, scScopeData {}, grabScopeData {};
     static float pointFreq(int i) { return 10.0f * std::pow(2000.0f, float(i) / float(numPoints - 1)); }
     static int pointIndex(float f) { return juce::jlimit(0, numPoints - 1, juce::roundToInt(std::log(f / 10.0f) / std::log(2000.0f) * float(numPoints - 1))); }
