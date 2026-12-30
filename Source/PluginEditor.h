@@ -76,6 +76,12 @@ private:
     int meterTextCounter = 0;
     double lastTimerMs = 0.0;
 
+    int hoverBand = -1, pillBand = -1;
+    juce::Rectangle<float> pillRect, pillTypeRect, pillSlopeRect;
+    juce::Point<int> lastPanelOrigin;
+    juce::Point<float> nodePos(int band) const;
+    juce::Point<int> panelOrigin() const;
+    void showPillMenu(const char* suffix, juce::Rectangle<float> at);
     int selectedBand = 0;
     int draggingBand = -1;
     bool showBandPanel = false;

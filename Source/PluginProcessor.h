@@ -49,6 +49,7 @@ public:
     static constexpr int numSpecSlices = 16;
 
     static int slopeIndexToStages(int idx);
+    static std::array<float, 6> makeStage(int type, int slopeIdx, int stage, double sr, float freq, float q, float gainDb);
 
     struct SharedSpectrumHub
     {
@@ -86,6 +87,10 @@ public:
                 dst[i] = data[(start + juce::uint32(i)) & (size - 1)].load(std::memory_order_relaxed);
         }
     };
+    std::array<float, numBands> smF {}, smG {}, smQ {};
+    static constexpr int lookSize = 4096;
+    std::array<std::array<float, lookSize>, 2> lookBuf {};
+    int lookPos = 0, lookLen = 0;
     AnalyzerRing preRing, postRing, scRing;
 
     std::atomic<float> outPeakL { 0.0f }, outPeakR { 0.0f };
