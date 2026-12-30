@@ -52,8 +52,9 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
         juce::PopupMenu menu;
         for (int pct : { 75, 100, 125, 150 })
             menu.addItem(pct, juce::String(pct) + "%", true, pct == juce::roundToInt(uiScale * 100.0f));
+        juce::Component::SafePointer<LoboEQ4AudioProcessorEditor> safe(this);
         menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(scaleButton),
-                           [safe = juce::Component::SafePointer<LoboEQ4AudioProcessorEditor>(this)](int pct)
+                           [safe](int pct) mutable
         {
             if (safe == nullptr || pct == 0) return;
             safe->uiScale = float(pct) / 100.0f;
