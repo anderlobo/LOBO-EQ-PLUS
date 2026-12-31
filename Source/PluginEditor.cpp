@@ -268,6 +268,129 @@ static juce::Path lightPath(int count, float x0, GetY&& getY)
     return p;
 }
 
+// ----- EQ Sketch: busca las bandas que mejor siguen el trazo
+struct SketchBand { int type = 0; double f = 1000.0, g = 0.0, q = 1.0; };
+
+static double sketchDb(const SketchBand& b, double f)
+{
+    using P = LoboEQ4AudioProcessor;
+    return 10.0 * std::log10(juce::jmax(1.0e-20, P::analogPower(P::analogStage(b.type, 1, 0, float(b.q), float(b.g)), f / b.f)));
+}
+
+static std::vector<SketchBand> fitSketch(const std::vector<double>& freqs, const std::vector<double>& target, int maxBands)
+{
+    const size_t n = freqs.size();
+    auto curve = [&](const std::vector<SketchBand>& bands)
+    {
+        std::vector<double> y(n, 0.0);
+        for (const auto& b : bands)
+            for (size_t i = 0; i < n; ++i) y[i] += sketchDb(b, freqs[i]);
+        return y;
+    };
+    auto cost = [&](const std::vector<SketchBand>& bands)
+    {
+        const auto y = curve(bands);
+        double c = 0.0;
+        for (size_t i = 0; i < n; ++i) c += (y[i] - target[i]) * (y[i] - target[i]);
+        for (const auto& b : bands) c += 0.002 * b.g * b.g; // evita bandas enormes que se cancelan
+        return c / double(n);
+    };
+    auto moved = [](SketchBand b, int k, double d)
+    {
+        if (k == 0) b.f = juce::jlimit(12.0, 28000.0, b.f * std::exp(d));
+        if (k == 1) b.g = juce::jlimit(-24.0, 24.0, b.g + d);
+        if (k == 2) b.q = juce::jlimit(0.2, b.type == 0 ? 8.0 : 1.4, b.q * std::exp(d));
+        return b;
+    };
+    // Levenberg-Marquardt sobre frecuencia, ganancia y Q de todas las bandas a la vez
+    auto refine = [&](std::vector<SketchBand>& bands, int rounds)
+    {
+        const size_t m = bands.size() * 3;
+        double lambda = 0.05, now = cost(bands);
+        for (int r = 0; r < rounds; ++r)
+        {
+            const auto y = curve(bands);
+            std::vector<double> J(n * m), A(m * m, 0.0), v(m, 0.0);
+            for (size_t p = 0; p < m; ++p)
+            {
+                const auto& b = bands[p / 3];
+                const double h = p % 3 == 1 ? 0.02 : 0.005;
+                const auto up = moved(b, int(p % 3), h);
+                for (size_t i = 0; i < n; ++i) J[i * m + p] = (sketchDb(up, freqs[i]) - sketchDb(b, freqs[i])) / h;
+            }
+            for (size_t i = 0; i < n; ++i)
+                for (size_t p = 0; p < m; ++p)
+                {
+                    v[p] += J[i * m + p] * (target[i] - y[i]);
+                    for (size_t q = 0; q < m; ++q) A[p * m + q] += J[i * m + p] * J[i * m + q];
+                }
+            for (size_t p = 1; p < m; p += 3) { A[p * m + p] += 0.002; v[p] -= 0.002 * bands[p / 3].g; }
+            for (size_t p = 0; p < m; ++p) A[p * m + p] += lambda * (A[p * m + p] + 1.0e-3 * double(n));
+            for (size_t p = 0; p < m; ++p) // Gauss
+            {
+                const double pivot = A[p * m + p];
+                if (std::abs(pivot) < 1.0e-12) return;
+                for (size_t q = p + 1; q < m; ++q)
+                {
+                    const double k = A[q * m + p] / pivot;
+                    for (size_t c = p; c < m; ++c) A[q * m + c] -= k * A[p * m + c];
+                    v[q] -= k * v[p];
+                }
+            }
+            for (size_t p = m; p-- > 0;)
+            {
+                for (size_t c = p + 1; c < m; ++c) v[p] -= A[p * m + c] * v[c];
+                v[p] /= A[p * m + p];
+            }
+            auto next = bands;
+            for (size_t p = 0; p < m; ++p)
+                next[p / 3] = moved(next[p / 3], int(p % 3), p % 3 == 1 ? juce::jlimit(-6.0, 6.0, v[p]) : juce::jlimit(-0.7, 0.7, v[p]));
+            const double after = cost(next);
+            if (after < now)
+            {
+                const bool settled = now - after < 1.0e-5;
+                bands = next;
+                now = after;
+                lambda = juce::jmax(1.0e-4, lambda * 0.4);
+                if (settled) break;
+            }
+            else if ((lambda *= 4.0) > 1.0e4) break;
+        }
+        return;
+    };
+
+    std::vector<SketchBand> best;
+    double bestCost = cost(best);
+    while (int(best.size()) < maxBands)
+    {
+        const auto y = curve(best);
+        double worst = 0.0;
+        for (size_t i = 0; i < n; ++i) worst = juce::jmax(worst, std::abs(target[i] - y[i]));
+        if (worst < 0.35) break;
+        std::vector<SketchBand> winner;
+        double winnerCost = bestCost;
+        for (int type = 0; type < 3; ++type)
+            for (int at = 0; at < 8; ++at) // prueba en varios sitios: campana, shelf de graves y de agudos
+            {
+                const size_t i = size_t((double(at) + 0.5) / 8.0 * double(n));
+                double g = target[i] - y[i];
+                if (type == 1) g = target.front() - y.front();
+                if (type == 2) g = target.back() - y.back();
+                if (std::abs(g) < 0.2) continue;
+                auto trial = best;
+                trial.push_back({ type, freqs[i], g, type == 0 ? 1.2 : 1.0 });
+                refine(trial, 12);
+                if (const double c = cost(trial); c < winnerCost) { winnerCost = c; winner = trial; }
+            }
+        if (winner.empty() || winnerCost > bestCost * 0.9) break; // otra banda ya no aporta
+        refine(winner, 40);
+        best = winner;
+        bestCost = cost(best);
+    }
+    best.erase(std::remove_if(best.begin(), best.end(), [](const SketchBand& b) { return std::abs(b.g) < 0.25; }), best.end());
+    return best;
+}
+
 // Cambio de un solo paso, con aviso de inicio y fin para grabar bien la automatizacion
 // 6 dB/oct solo existe en shelves y cortes; en los demas el minimo es 12
 static bool hasSixDb(int type) { return type >= 1 && type <= 4; }
@@ -366,6 +489,7 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
     {
         if (!abIsB) { stateA = audioProcessor.apvts.copyState(); audioProcessor.apvts.replaceState(stateB.createCopy()); abIsB = true; }
         else        { stateB = audioProcessor.apvts.copyState(); audioProcessor.apvts.replaceState(stateA.createCopy()); abIsB = false; }
+        saveView(); // A/B cambia el sonido, no la vista
         selectBand(selectedBand);
         repaint();
     };
@@ -384,6 +508,7 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
     presetBox.setColour(juce::ComboBox::backgroundColourId, juce::Colour(0x00000000));
     presetBox.setColour(juce::ComboBox::outlineColourId, juce::Colour(0x00000000));
     presetBox.setColour(juce::ComboBox::textColourId, juce::Colours::white.withAlpha(0.88f));
+    presetBox.onSamePick = [this] { presetBox.onChange(); }; // elegir el que ya esta puesto lo vuelve a cargar
     presetBox.onChange = [this]
     {
         const int id = presetBox.getSelectedId();
@@ -579,40 +704,49 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
     };
     addAndMakeVisible(splitBandBtn);
 
+    viewRangeDb = float(double(saved.getProperty("curveRange", 12.0)));
+    if (viewRangeDb != 6.0f && viewRangeDb != 30.0f) viewRangeDb = 12.0f;
     specResBox.addItemList({ "Low", "Medium", "Maximum" }, 1);
-    specResBox.setSelectedId(2, juce::dontSendNotification);
+    specResBox.setSelectedId(juce::jlimit(1, 3, int(saved.getProperty("anRes", 2))), juce::dontSendNotification);
+    specResBox.onChange = [this] { saveView(); };
     addChildComponent(specResBox);
 
     specSpeedBox.addItemList({ "Slow", "Medium", "Fast" }, 1);
-    specSpeedBox.setSelectedId(2, juce::dontSendNotification);
+    specSpeedBox.setSelectedId(juce::jlimit(1, 3, int(saved.getProperty("anSpeed", 2))), juce::dontSendNotification);
+    specSpeedBox.onChange = [this] { saveView(); };
     addChildComponent(specSpeedBox);
 
     specRangeBox.addItemList({ "60 dB", "90 dB", "120 dB" }, 1);
     specRangeBox.setSelectedId(juce::jlimit(1, 3, int(saved.getProperty("anRange", 3))), juce::dontSendNotification);
-    specRangeBox.onChange = [this] { audioProcessor.apvts.state.setProperty("anRange", specRangeBox.getSelectedId(), nullptr); };
+    specRangeBox.onChange = [this] { saveView(); };
     addChildComponent(specRangeBox);
 
     specTiltSlider.setRange(-6.0, 6.0, 0.5);
-    specTiltSlider.setValue(4.5, juce::dontSendNotification);
+    specTiltSlider.setValue(double(saved.getProperty("anTilt", 4.5)), juce::dontSendNotification);
+    specTiltSlider.onValueChange = [this] { saveView(); };
     specTiltSlider.setSliderStyle(juce::Slider::LinearHorizontal);
     specTiltSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 44, 18);
     specTiltSlider.setTextValueSuffix(" dB");
     addChildComponent(specTiltSlider);
 
-    specPreBtn.setToggleState(true, juce::dontSendNotification);
-    specPreBtn.onClick = [this] { specPre = specPreBtn.getToggleState(); repaint(); };
+    specPre = bool(saved.getProperty("anPre", true));
+    specPreBtn.setToggleState(specPre, juce::dontSendNotification);
+    specPreBtn.onClick = [this] { specPre = specPreBtn.getToggleState(); saveView(); repaint(); };
     addChildComponent(specPreBtn);
 
-    specPostBtn.setToggleState(true, juce::dontSendNotification);
-    specPostBtn.onClick = [this] { specPost = specPostBtn.getToggleState(); repaint(); };
+    specPost = bool(saved.getProperty("anPost", true));
+    specPostBtn.setToggleState(specPost, juce::dontSendNotification);
+    specPostBtn.onClick = [this] { specPost = specPostBtn.getToggleState(); saveView(); repaint(); };
     addChildComponent(specPostBtn);
 
-    specSCBtn.setToggleState(false, juce::dontSendNotification);
-    specSCBtn.onClick = [this] { specSC = specSCBtn.getToggleState(); repaint(); };
+    specSC = bool(saved.getProperty("anSC", false));
+    specSCBtn.setToggleState(specSC, juce::dontSendNotification);
+    specSCBtn.onClick = [this] { specSC = specSCBtn.getToggleState(); saveView(); repaint(); };
     addChildComponent(specSCBtn);
 
-    specColBtn.setToggleState(true, juce::dontSendNotification);
-    specColBtn.onClick = [this] { specCollision = specColBtn.getToggleState(); repaint(); };
+    specCollision = bool(saved.getProperty("anCol", true));
+    specColBtn.setToggleState(specCollision, juce::dontSendNotification);
+    specColBtn.onClick = [this] { specCollision = specColBtn.getToggleState(); saveView(); repaint(); };
     addChildComponent(specColBtn);
 
     styleBtn(prevBandBtn);
@@ -826,6 +960,47 @@ juce::String LoboEQ4AudioProcessorEditor::hintAt(juce::Point<int> pos)
     if (pos.y > 54 && pos.y < getHeight() - 34 && pos.x > 8 && pos.x < getWidth() - 40)
         return u("Doble clic: crear banda · Arrastrar: seleccionar varias");
     return {};
+}
+
+void LoboEQ4AudioProcessorEditor::saveView()
+{
+    auto& state = audioProcessor.apvts.state;
+    state.setProperty("anRes", specResBox.getSelectedId(), nullptr);
+    state.setProperty("anSpeed", specSpeedBox.getSelectedId(), nullptr);
+    state.setProperty("anRange", specRangeBox.getSelectedId(), nullptr);
+    state.setProperty("anTilt", specTiltSlider.getValue(), nullptr);
+    state.setProperty("anPre", specPre, nullptr);
+    state.setProperty("anPost", specPost, nullptr);
+    state.setProperty("anSC", specSC, nullptr);
+    state.setProperty("anCol", specCollision, nullptr);
+    state.setProperty("curveRange", double(viewRangeDb), nullptr);
+    state.setProperty("uiW", getWidth(), nullptr);
+    state.setProperty("uiH", getHeight(), nullptr);
+    state.setProperty("uiScale", uiScale, nullptr);
+    state.setProperty("uiFull", isFull, nullptr);
+}
+
+void PresetBox::showPopup()
+{
+    juce::PopupMenu menu = *getRootMenu();
+    for (juce::PopupMenu::MenuItemIterator it(menu, true); it.next();)
+        if (auto& item = it.getItem(); item.itemID != 0) item.isTicked = item.itemID == getSelectedId();
+    juce::Component::SafePointer<PresetBox> safe(this);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withItemThatMustBeVisible(getSelectedId())
+                           .withInitiallySelectedItem(getSelectedId()).withMinimumWidth(getWidth()).withStandardItemHeight(24),
+                       [safe](int id)
+    {
+        if (safe == nullptr) return;
+        safe->hidePopup();
+        safe->pick(id);
+    });
+}
+
+void PresetBox::pick(int id)
+{
+    if (id == 0) return;
+    if (id == getSelectedId()) { if (onSamePick) onSamePick(); }
+    else setSelectedId(id);
 }
 
 void LoboEQ4AudioProcessorEditor::setBandPanelVisible(bool visible)
@@ -1361,38 +1536,11 @@ void LoboEQ4AudioProcessorEditor::runFrame()
 
     {
         auto* hub = audioProcessor.sharedSpectrum.operator->();
-        int mySlot = -1;
-        double sr = audioProcessor.getCurrentSampleRate();
+        int mySlot = -1; // lo publica el procesador, tambien con la ventana cerrada
         for (int s = 0; s < LoboEQ4AudioProcessor::SharedSpectrumHub::maxInstances; ++s)
-        {
             if (hub->slots[size_t(s)].owner.load() == &audioProcessor) { mySlot = s; break; }
-        }
-        if (mySlot < 0)
-        {
-            for (int s = 0; s < LoboEQ4AudioProcessor::SharedSpectrumHub::maxInstances; ++s)
-            {
-                void* expected = nullptr;
-                double seen = hub->slots[size_t(s)].lastSeenMs.load();
-                if (hub->slots[size_t(s)].owner.load() == nullptr || (nowMs - seen) > 2000.0)
-                {
-                    expected = hub->slots[size_t(s)].owner.load();
-                    if (hub->slots[size_t(s)].owner.compare_exchange_strong(expected, &audioProcessor))
-                    { mySlot = s; break; }
-                }
-            }
-        }
-        if (mySlot >= 0)
-        {
-            hub->slots[size_t(mySlot)].lastSeenMs.store(nowMs);
-            for (int k = 0; k < LoboEQ4AudioProcessor::SharedSpectrumHub::numBins && audioProcessor.viewPlace.load() == 0; ++k)
-            {
-                float f = 20.0f * std::pow(1000.0f, float(k) / float(LoboEQ4AudioProcessor::SharedSpectrumHub::numBins - 1));
-                const float v = 1.0f + (scopeData[size_t(pointIndex(f))] - 1.0f) * -floorDb / 90.0f; // misma escala en todas las instancias
-                hub->slots[size_t(mySlot)].bins[size_t(k)].store(v);
-            }
-        }
         collisionBins.fill(0.0f);
-        if (specCollision)
+        if (specCollision && mySlot >= 0)
         {
             for (int s = 0; s < LoboEQ4AudioProcessor::SharedSpectrumHub::maxInstances; ++s)
             {
@@ -2163,7 +2311,11 @@ void LoboEQ4AudioProcessorEditor::paint(juce::Graphics& g)
 
     g.setColour(juce::Colours::white.withAlpha(0.8f));
     g.setFont(juce::FontOptions(11.5f));
-    g.drawText("Analyzer: Pre+Post", int(analyzerBtnRect.getX()), int(analyzerBtnRect.getY()),
+    juce::StringArray shown;
+    if (specPre)  shown.add("Pre");
+    if (specPost) shown.add("Post");
+    if (specSC)   shown.add("SC");
+    g.drawText("Analyzer: " + (shown.isEmpty() ? juce::String("Off") : shown.joinIntoString("+")), int(analyzerBtnRect.getX()), int(analyzerBtnRect.getY()),
                int(analyzerBtnRect.getWidth()), int(analyzerBtnRect.getHeight()), juce::Justification::centred);
 
     bool byp = audioProcessor.apvts.getRawParameterValue("global_bypass")->load() > 0.5f;
@@ -2409,6 +2561,7 @@ void LoboEQ4AudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
     if (rangeBadgeRect.contains(e.position))
     {
         viewRangeDb = (viewRangeDb <= 6.5f) ? 12.0f : (viewRangeDb <= 13.0f ? 30.0f : 6.0f);
+        saveView();
         repaint();
         return;
     }
@@ -2703,8 +2856,19 @@ void LoboEQ4AudioProcessorEditor::mouseWheelMove(const juce::MouseEvent& e, cons
         nudgeOutput(wheel.isReversed ? -wheel.deltaY : wheel.deltaY);
         return;
     }
-    if (!showBandPanel) return;
-    auto prefix = "band" + juce::String(selectedBand) + "_";
+    // la rueda ajusta el nodo que esta debajo del mouse; si no hay ninguno, la banda abierta
+    int band = showBandPanel ? selectedBand : -1;
+    float best = 15.0f;
+    for (int b = 0; b < LoboEQ4AudioProcessor::numBands; ++b)
+        if (audioProcessor.apvts.getRawParameterValue("band" + juce::String(b) + "_created")->load() > 0.5f)
+            if (const float dist = nodePos(b).getDistanceFrom(at); dist < best)
+            {
+                best = dist;
+                band = b;
+            }
+    if (best >= 15.0f && pillBand >= 0 && pillRect.contains(at)) band = pillBand;
+    if (band < 0) return;
+    auto prefix = "band" + juce::String(band) + "_";
     if (auto* qParam = audioProcessor.apvts.getParameter(prefix + "q"))
     {
         float curQ = audioProcessor.apvts.getRawParameterValue(prefix + "q")->load();
@@ -2767,30 +2931,49 @@ void LoboEQ4AudioProcessorEditor::mouseUp(const juce::MouseEvent& e)
             juce::Rectangle<float> area(8.0f, 54.0f, float(getWidth() - 48), float(getHeight() - 88));
             audioProcessor.undoManager.beginNewTransaction("EQ Sketch");
             std::vector<juce::Point<float>> sorted = sketchPoints;
-            std::sort(sorted.begin(), sorted.end(), [](auto& a, auto& b) { return a.x < b.x; });
-            int maxNew = 5;
-            size_t step = juce::jmax<size_t>(1, sorted.size() / size_t(maxNew));
-            for (size_t i = 0; i < sorted.size() && maxNew > 0; i += step)
+            std::stable_sort(sorted.begin(), sorted.end(), [](auto& a, auto& b) { return a.x < b.x; });
+            // el trazo, en 80 puntos parejos y con el pulso de la mano suavizado
+            std::vector<double> freqs, target;
+            const float x0 = sorted.front().x, x1 = juce::jmax(x0 + 1.0f, sorted.back().x);
+            const float wide = juce::jmax(6.0f, (x1 - x0) / 60.0f);
+            for (int i = 0; i < 80; ++i)
             {
-                float f = xToFreq(sorted[i].x, area);
-                float g = unscaled(yToDb(sorted[i].y, area), 0.0f);
-                if (std::abs(g) < 0.8f) continue;
+                const float x = x0 + (x1 - x0) * float(i) / 79.0f;
+                size_t k = 1;
+                while (k + 1 < sorted.size() && sorted[k].x < x) ++k;
+                const auto a = sorted[k - 1], b = sorted[k];
+                const float line = b.x - a.x > 0.5f ? a.y + (b.y - a.y) * juce::jlimit(0.0f, 1.0f, (x - a.x) / (b.x - a.x)) : 0.5f * (a.y + b.y);
+                double sum = 2.0 * double(line), weight = 2.0;
+                for (const auto& p : sorted)
+                    if (const double w = 1.0 - double(std::abs(p.x - x) / wide); w > 0.0)
+                    {
+                        const double slope = b.x - a.x > 0.5f ? double((b.y - a.y) / (b.x - a.x)) : 0.0;
+                        sum += w * (double(p.y) - slope * double(p.x - x));
+                        weight += w;
+                    }
+                freqs.push_back(double(xToFreq(x, area)));
+                target.push_back(double(unscaled(yToDb(float(sum / weight), area), 0.0f)));
+            }
+            int freeBands = 0;
+            for (int b = 0; b < LoboEQ4AudioProcessor::numBands; ++b)
+                freeBands += audioProcessor.apvts.getRawParameterValue("band" + juce::String(b) + "_created")->load() < 0.5f ? 1 : 0;
+            for (const auto& made : fitSketch(freqs, target, juce::jmin(6, freeBands)))
+            {
                 for (int b = 0; b < LoboEQ4AudioProcessor::numBands; ++b)
                 {
                     auto pfx = "band" + juce::String(b) + "_";
                     if (audioProcessor.apvts.getRawParameterValue(pfx + "created")->load() < 0.5f)
                     {
-                        if (auto* p = audioProcessor.apvts.getParameter(pfx + "freq")) touch(p, p->convertTo0to1(f));
-                        if (auto* p = audioProcessor.apvts.getParameter(pfx + "gain")) touch(p, p->convertTo0to1(g));
-                        if (auto* p = audioProcessor.apvts.getParameter(pfx + "q")) touch(p, p->convertTo0to1(1.1f));
-                        if (auto* p = audioProcessor.apvts.getParameter(pfx + "type")) touch(p, 0.0f);
+                        if (auto* p = audioProcessor.apvts.getParameter(pfx + "freq")) touch(p, p->convertTo0to1(float(made.f)));
+                        if (auto* p = audioProcessor.apvts.getParameter(pfx + "gain")) touch(p, p->convertTo0to1(float(made.g)));
+                        if (auto* p = audioProcessor.apvts.getParameter(pfx + "q")) touch(p, p->convertTo0to1(float(made.q)));
+                        if (auto* p = audioProcessor.apvts.getParameter(pfx + "type")) touch(p, p->convertTo0to1(float(made.type)));
                         if (auto* p = audioProcessor.apvts.getParameter(pfx + "slope")) touch(p, p->convertTo0to1(1.0f));
                         if (auto* p = audioProcessor.apvts.getParameter(pfx + "placement")) touch(p, 0.0f);
                         if (auto* p = audioProcessor.apvts.getParameter(pfx + "dyn")) touch(p, p->convertTo0to1(0.0f));
                         if (auto* p = audioProcessor.apvts.getParameter(pfx + "bypassed")) touch(p, 0.0f);
                         if (auto* p = audioProcessor.apvts.getParameter(pfx + "created")) touch(p, 1.0f);
                         selectBand(b);
-                        --maxNew;
                         break;
                     }
                 }

@@ -22,6 +22,15 @@ public:
     juce::Font getTextButtonFont(juce::TextButton&, int) override { return juce::FontOptions(12.0f, juce::Font::bold); }
 };
 
+// Lista de presets que tambien avisa al elegir el que ya esta puesto
+class PresetBox : public juce::ComboBox
+{
+public:
+    std::function<void()> onSamePick;
+    void showPopup() override;
+    void pick(int id);
+};
+
 class LoboEQ4AudioProcessorEditor : public juce::AudioProcessorEditor,
                                    private juce::Timer
 {
@@ -48,6 +57,7 @@ private:
     juce::String hintText;
     void setBandPanelVisible(bool visible);
     void loadPreset(int index);
+    void saveView();
     static constexpr int userId = 100, saveId = 100000, folderId = 100001;
     int currentPreset = 1;
     juce::Array<juce::File> userPresets;
@@ -166,7 +176,8 @@ private:
     juce::TextButton undoButton { "Undo" }, redoButton { "Redo" };
     juce::TextButton abButton { "A/B" }, copyButton { "Copy" };
     juce::TextButton prevPresetBtn { "<" }, nextPresetBtn { ">" }, sketchButton { "Sketch" }, helpButton { "Help" };
-    juce::ComboBox presetBox, phaseBox;
+    PresetBox presetBox;
+    juce::ComboBox phaseBox;
 
     juce::ToggleButton autoGainBtn { "Auto" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> autoGainAtt;

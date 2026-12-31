@@ -39,6 +39,62 @@ LoboEQ4AudioProcessor::LoboEQ4AudioProcessor()
     }
 }
 
+LoboEQ4AudioProcessor::~LoboEQ4AudioProcessor()
+{
+    if (hubSlot >= 0)
+    {
+        void* mine = this;
+        sharedSpectrum->slots[size_t(hubSlot)].owner.compare_exchange_strong(mine, nullptr);
+    }
+}
+
+// Cada pista publica su espectro 10 veces por segundo, tenga o no la ventana abierta,
+// para que las demas puedan marcar los choques.
+void LoboEQ4AudioProcessor::publishSpectrum(const float* l, const float* r, int num)
+{
+    for (int i = 0; i < num; ++i)
+    {
+        hubRing[size_t(hubPos)] = 0.5f * (l[i] + r[i]);
+        hubPos = (hubPos + 1) & (specFftSize - 1);
+    }
+    hubWait -= num;
+    if (hubWait > 0) return;
+    hubWait = int(currentSampleRate * 0.1);
+
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    auto& slots = sharedSpectrum->slots;
+    if (hubSlot < 0 || slots[size_t(hubSlot)].owner.load() != this)
+    {
+        hubSlot = -1;
+        for (int s = 0; s < SharedSpectrumHub::maxInstances && hubSlot < 0; ++s)
+        {
+            void* expected = slots[size_t(s)].owner.load();
+            if ((expected == nullptr || now - slots[size_t(s)].lastSeenMs.load() > 5000.0)
+                && slots[size_t(s)].owner.compare_exchange_strong(expected, this))
+                hubSlot = s;
+        }
+        if (hubSlot < 0) return;
+    }
+
+    for (int n = 0; n < specFftSize; ++n)
+        specWorkIn[size_t(n)] = { hubRing[size_t((hubPos + n) & (specFftSize - 1))] * specHann[size_t(n)], 0.0f };
+    specFFT.perform(specWorkIn.data(), hubOut.data(), false);
+    auto& slot = slots[size_t(hubSlot)];
+    for (int b = 0; b < SharedSpectrumHub::numBins; ++b)
+    {
+        const float f = 20.0f * std::pow(1000.0f, float(b) / float(SharedSpectrumHub::numBins - 1));
+        const float pos = f * float(specFftSize) / float(currentSampleRate);
+        const int from = juce::jlimit(1, specBins - 1, juce::roundToInt(pos * 0.947f)), to = juce::jlimit(from, specBins - 1, juce::roundToInt(pos * 1.056f));
+        float peak = 0.0f;
+        for (int k = from; k <= to; ++k) peak = juce::jmax(peak, std::norm(hubOut[size_t(k)]));
+        const float db = 10.0f * std::log10(peak * 16.0f / (float(specFftSize) * float(specFftSize)) + 1.0e-12f) + 4.5f * std::log2(f / 1000.0f);
+        float& v = hubLevel[size_t(b)];
+        v = juce::jmax(juce::jlimit(0.0f, 1.0f, 1.0f + db / 90.0f), v - 3.0f / 90.0f); // cae 30 dB por segundo
+        slot.bins[size_t(b)].store(v);
+    }
+    slot.lastSeenMs.store(now);
+}
+
 int LoboEQ4AudioProcessor::slopeIndexToStages(int idx)
 {
     static constexpr int stages[7] = { 1, 1, 2, 3, 4, 6, 8 };
@@ -1220,6 +1276,7 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
     {
         postRing.push(channelView(postView, chL[i], chR[i]));
     }
+    publishSpectrum(chL, chR, totalSamples);
 }
 
 void LoboEQ4AudioProcessor::getStateInformation(juce::MemoryBlock& destData)

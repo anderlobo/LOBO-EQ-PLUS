@@ -9,7 +9,7 @@ class LoboEQ4AudioProcessor : public juce::AudioProcessor
 {
 public:
     LoboEQ4AudioProcessor();
-    ~LoboEQ4AudioProcessor() override = default;
+    ~LoboEQ4AudioProcessor() override;
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
@@ -65,7 +65,7 @@ public:
 
     struct SharedSpectrumHub
     {
-        static constexpr int maxInstances = 16;
+        static constexpr int maxInstances = 64;
         static constexpr int numBins = 64;
         struct Slot
         {
@@ -76,6 +76,12 @@ public:
         std::array<Slot, maxInstances> slots {};
     };
     juce::SharedResourcePointer<SharedSpectrumHub> sharedSpectrum;
+    int hubSlot = -1;
+    int hubWait = 0;
+    std::array<float, 4096> hubRing {}; // suma de los dos lados, siempre: no depende de lo que muestre la ventana
+    int hubPos = 0;
+    std::array<float, SharedSpectrumHub::numBins> hubLevel {};
+    void publishSpectrum(const float* l, const float* r, int num);
 
     static bool dynamicType(int type) { return type <= 4 || type == 7; }
     float bandGain(int b) const;  // con Gain Scale aplicado
@@ -268,6 +274,7 @@ private:
     std::array<SpecPoints, numBands> specEnv {}, specShape {}, specGain {};
     std::array<std::array<float, 6>, numBands> specShapeKey {};
     std::array<std::array<juce::dsp::Complex<float>, specFftSize>, 4> specData {};
+    std::array<juce::dsp::Complex<float>, specFftSize> hubOut {};
     std::array<juce::dsp::Complex<float>, specFftSize> specWorkIn {};
     // banco de resonadores fijos sin latencia: 5 colocaciones (estereo, mid, side, left, right)
     static constexpr int specBlock = 32;
