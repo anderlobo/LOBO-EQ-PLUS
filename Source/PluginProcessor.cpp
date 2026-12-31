@@ -377,6 +377,8 @@ void LoboEQ4AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock
     linPaths[0] = {};
     linClock = 0;
     scBand.setSize(numBands * 2, juce::jmax(64, samplesPerBlock));
+    scLate.setSize(2, juce::jmax(64, samplesPerBlock));
+    for (auto& d : scDelay) d.fill(0.0f);
     for (auto& f : scFilters) f = {};
     autoLevel.fill(-25.0f);
     for (auto& k : filterKey) k.fill(-1.0f);
@@ -958,11 +960,28 @@ void LoboEQ4AudioProcessor::processSolo(juce::dsp::ProcessContextReplacing<float
     if (b < 0 || b >= numBands) return;
     const auto& B = bp[size_t(b)];
     const auto shape = soloShape(int(B.type->load()), B.q->load());
-    for (int s = 0; s < 2; ++s)
+    const float target = B.freq->load();
+    if (soloMix == 0.0f || soloFreqBand != b) soloFreq = target;
+    soloFreqBand = b;
+    auto& block = ctx.getOutputBlock();
+    const size_t total = block.getNumSamples();
+    for (size_t at = 0; at < total; at += 16) // al arrastrar en Solo, el filtro se desliza sin escalones
     {
-        *soloFilters[size_t(s)].state = makeStage(shape.type, shape.slope, shape.type == 6 ? 0 : s, currentSampleRate, B.freq->load(), shape.q, 0.0f);
-        soloFilters[size_t(s)].process(ctx);
+        const size_t n = juce::jmin<size_t>(16, total - at);
+        soloFreq *= std::pow(target / soloFreq, 1.0f - std::exp(-float(n) / float(currentSampleRate * 0.012)));
+        if (std::abs(soloFreq - target) < target * 1.0e-4f) soloFreq = target;
+        auto part = block.getSubBlock(at, n);
+        juce::dsp::ProcessContextReplacing<float> sub(part);
+        for (int s = 0; s < 2; ++s)
+        {
+            if (at == 0 || soloFreq != target)
+                *soloFilters[size_t(s)].state = makeStage(shape.type, shape.slope, shape.type == 6 ? 0 : s, currentSampleRate, soloFreq, shape.q, 0.0f);
+            soloFilters[size_t(s)].process(sub);
+        }
     }
+    if (soloFreq == target)
+        for (int s = 0; s < 2; ++s)
+            *soloFilters[size_t(s)].state = makeStage(shape.type, shape.slope, shape.type == 6 ? 0 : s, currentSampleRate, soloFreq, shape.q, 0.0f);
 }
 
 void LoboEQ4AudioProcessor::processBands(juce::dsp::AudioBlock<float>& block)
@@ -1122,10 +1141,25 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         }
     }
 
+    const float* specSide[2] = { nullptr, nullptr };
+    if (scPtr != nullptr)
+        for (int c = 0; c < 2; ++c)
+        {
+            specSide[c] = scBus.getReadPointer(juce::jmin(c, scBus.getNumChannels() - 1));
+            if (baseLat == 0) continue;
+            // el audio ya sale con la latencia del modo de fase: el sidechain debe llegar igual de tarde
+            if (scLate.getNumSamples() < totalSamples) scLate.setSize(2, totalSamples, false, false, true);
+            auto* late = scLate.getWritePointer(c);
+            for (int i = 0; i < totalSamples; ++i)
+            {
+                scDelay[size_t(c)][size_t((scDelayPos + i) & (scDelaySize - 1))] = specSide[c][i];
+                late[i] = scDelay[size_t(c)][size_t((scDelayPos + i + scDelaySize - baseLat) & (scDelaySize - 1))];
+            }
+            specSide[c] = late;
+        }
+    scDelayPos = (scDelayPos + totalSamples) & (scDelaySize - 1);
     runSpectral(mainBus.getWritePointer(0), isStereo ? mainBus.getWritePointer(1) : nullptr,
-                scPtr != nullptr ? scBus.getReadPointer(0) : nullptr,
-                scPtr != nullptr ? scBus.getReadPointer(scBus.getNumChannels() > 1 ? 1 : 0) : nullptr,
-                totalSamples, anySpectralActive);
+                specSide[0], specSide[1], totalSamples, anySpectralActive);
 
     // ----- Duck: baja todo el volumen, sin latencia; llega abajo en 1-2 ms
     const int extraLat = baseLat;

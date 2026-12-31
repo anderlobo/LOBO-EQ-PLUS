@@ -1,5 +1,17 @@
 cmake_minimum_required(VERSION 3.22)
-project(LoboEQ4 VERSION 1.0.0)
+
+# Version = 1.1.N. N es el numero de cambios guardados en git: sube solo con cada actualizacion.
+# Para un salto grande, cambia el 1.1 de aqui abajo.
+set(LOBO_VERSION_BASE "1.1")
+set(LOBO_BUILD 0)
+execute_process(COMMAND git rev-list --count HEAD
+                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                OUTPUT_VARIABLE LOBO_COUNT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(LOBO_COUNT MATCHES "^[0-9]+$")
+    set(LOBO_BUILD ${LOBO_COUNT})
+endif()
+project(LoboEQ4 VERSION ${LOBO_VERSION_BASE}.${LOBO_BUILD})
+message(STATUS "LOBO EQ+ version ${PROJECT_VERSION}")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

@@ -12,6 +12,8 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # historial completo: de ahi sale el numero de version
 
       - name: Configure CMake
         run: cmake -B build

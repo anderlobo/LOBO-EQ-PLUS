@@ -31,6 +31,15 @@ public:
     void pick(int id);
 };
 
+// Ventana "Sobre mi": cubre el plugin y se cierra con un clic
+class AboutBox : public juce::Component
+{
+public:
+    std::function<void(juce::Graphics&, juce::Rectangle<int>)> onPaint;
+    void paint(juce::Graphics& g) override { if (onPaint) onPaint(g, getLocalBounds()); }
+    void mouseDown(const juce::MouseEvent&) override { setVisible(false); }
+};
+
 class LoboEQ4AudioProcessorEditor : public juce::AudioProcessorEditor,
                                    private juce::Timer
 {
@@ -47,6 +56,7 @@ public:
     void mouseMove(const juce::MouseEvent& e) override;
     void mouseExit(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent& e) override;
+    bool keyPressed(const juce::KeyPress& key) override;
 
 private:
     void timerCallback() override;
@@ -58,6 +68,14 @@ private:
     void setBandPanelVisible(bool visible);
     void loadPreset(int index);
     void saveView();
+    void deleteFrom(int band);
+    void deleteBands(std::vector<int> bands);
+    void refreshSoloButton();
+    void paintAbout(juce::Graphics&, juce::Rectangle<int> bounds);
+    AboutBox about;
+    bool deleteWasDown = false, soloGrab = false, soloMoved = false;
+    int soloBefore = -1;
+    juce::Point<float> soloStart, dragOffset;
     static constexpr int userId = 100, saveId = 100000, folderId = 100001;
     int currentPreset = 1;
     juce::Array<juce::File> userPresets;

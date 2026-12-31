@@ -1,6 +1,10 @@
 #include "PluginEditor.h"
 #include <algorithm>
 
+#ifndef JucePlugin_VersionString
+ #define JucePlugin_VersionString "dev"
+#endif
+
 namespace icons
 {
     // forma del filtro en pequeno
@@ -559,6 +563,7 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
         menu.addItem(1, juce::String::fromUTF8("Mostrar ayuda al pasar el mouse"), true, showHints);
         menu.addSeparator();
         menu.addItem(2, juce::String::fromUTF8("Guía rápida..."));
+        menu.addItem(3, juce::String::fromUTF8("Sobre mí..."));
         juce::Component::SafePointer<LoboEQ4AudioProcessorEditor> safe(this);
         menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(helpButton), [safe](int r) mutable
         {
@@ -571,13 +576,19 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
                 prefs.saveIfNeeded();
                 safe->repaint();
             }
+            else if (r == 3)
+            {
+                safe->about.setVisible(true);
+                safe->about.toFront(false);
+            }
             else if (r == 2)
                 juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
                     juce::String::fromUTF8("LOBO EQ+ - Guía rápida"),
                     juce::String::fromUTF8("Doble clic: crear banda (hasta 24)\nArrastrar nodo: frecuencia / ganancia\n"
                                            "Ctrl + clic en nodo: cambiar la pendiente (slope)\nAlt + clic en nodo: bypass de la banda\n"
                                            "Rueda del mouse: Q\nClic en valor: editar número exacto\n"
-                                           "Clic en 12 dB: cambiar rango (±6 / ±12 / ±30 dB)\nArrastrar en vacío: selección múltiple"));
+                                           "Clic en 12 dB: cambiar rango (±6 / ±12 / ±30 dB)\nArrastrar en vacío: selección múltiple\n"
+                                           "Supr con varias seleccionadas: borrarlas todas\nArrastrar los audífonos: mover la banda escuchándola en Solo"));
         });
     };
     addAndMakeVisible(helpButton);
@@ -642,30 +653,7 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
     addAndMakeVisible(soloBandBtn);
 
     styleBtn(deleteBandBtn);
-    deleteBandBtn.onClick = [this]
-    {
-        audioProcessor.undoManager.beginNewTransaction("Delete Band");
-        auto prefix = "band" + juce::String(selectedBand) + "_";
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "created"))   touch(p, 0.0f);
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "bypassed"))  touch(p, 0.0f);
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "sc"))        touch(p, 0.0f);
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "gain"))      touch(p, p->convertTo0to1(0.0f));
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "q"))         touch(p, p->convertTo0to1(1.0f));
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "spec"))      touch(p, 0.0f);
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "duck"))      touch(p, 0.0f);
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "dyn"))       touch(p, p->convertTo0to1(0.0f));
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "atk"))       touch(p, p->convertTo0to1(5.0f));
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "rel"))       touch(p, p->convertTo0to1(80.0f));
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "density"))   touch(p, p->convertTo0to1(50.0f));
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "type"))      touch(p, 0.0f);
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "slope"))     touch(p, p->convertTo0to1(1.0f));
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "placement")) touch(p, 0.0f);
-        extrasToDefault(selectedBand);
-        if (audioProcessor.soloBand.load() == selectedBand)
-            audioProcessor.soloBand.store(-1);
-        setBandPanelVisible(false);
-        repaint();
-    };
+    deleteBandBtn.onClick = [this] { deleteFrom(selectedBand); };
     addAndMakeVisible(deleteBandBtn);
 
     styleBtn(dynToggleBtn);
@@ -854,6 +842,10 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
     setSize(savedW, savedH);
     sizeReady = true;
     setOpaque(true);
+    setWantsKeyboardFocus(true);
+    setMouseClickGrabsKeyboardFocus(false); // el teclado solo se pide al seleccionar varias bandas
+    about.onPaint = [this](juce::Graphics& g, juce::Rectangle<int> r) { paintAbout(g, r); };
+    addChildComponent(about);
     startTimerHz(60);
 }
 
@@ -940,9 +932,9 @@ juce::String LoboEQ4AudioProcessorEditor::hintAt(juce::Point<int> pos)
     {
         if (pillTypeRect.contains(p))  return u("Tipo de filtro");
         if (pillSlopeRect.contains(p)) return u("Slope: pendiente del filtro (también Ctrl + clic en el nodo)");
-        if (miniSoloRect.contains(p))  return u("Solo: escucha solo la zona de esta banda");
+        if (miniSoloRect.contains(p))  return u("Solo: clic para escuchar la zona; arrastra para moverla escuchándola");
         if (miniBypRect.contains(p))   return u("Bypass: apaga la banda");
-        if (miniDelRect.contains(p))   return u("Borra la banda");
+        if (miniDelRect.contains(p))   return u(multiSelectedBands.size() > 1 ? "Borra las bandas seleccionadas" : "Borra la banda");
         return u("Frecuencia, ganancia y Q de la banda");
     }
     if (powerBtnRect.contains(p))    return u("Bypass general: apaga todo el plugin");
@@ -958,8 +950,76 @@ juce::String LoboEQ4AudioProcessorEditor::hintAt(juce::Point<int> pos)
     if (grabActive && std::abs(p.x - freqToX(grabFreq, { 8.0f, 54.0f, float(getWidth() - 48), float(getHeight() - 88) })) < 22.0f)
         return u("Arrastra el pico para crear una banda ahí");
     if (pos.y > 54 && pos.y < getHeight() - 34 && pos.x > 8 && pos.x < getWidth() - 40)
-        return u("Doble clic: crear banda · Arrastrar: seleccionar varias");
+        return u(multiSelectedBands.empty() ? "Doble clic: crear banda · Arrastrar: seleccionar varias" : "Supr: borrar las bandas seleccionadas");
     return {};
+}
+
+// Borra una banda; si esta dentro de una seleccion de varias, las borra todas. Un solo Undo las recupera.
+void LoboEQ4AudioProcessorEditor::deleteFrom(int band)
+{
+    const bool several = multiSelectedBands.size() > 1
+                      && std::find(multiSelectedBands.begin(), multiSelectedBands.end(), band) != multiSelectedBands.end();
+    deleteBands(several ? multiSelectedBands : std::vector<int> { band });
+}
+
+void LoboEQ4AudioProcessorEditor::deleteBands(std::vector<int> bands)
+{
+    if (bands.empty()) return;
+    audioProcessor.undoManager.beginNewTransaction(bands.size() > 1 ? "Delete Bands" : "Delete Band");
+    for (int b : bands)
+    {
+        const auto prefix = "band" + juce::String(b) + "_";
+        for (const char* key : { "created", "bypassed", "gain", "q", "type", "slope", "placement" })
+            if (auto* p = audioProcessor.apvts.getParameter(prefix + key)) touch(p, p->getDefaultValue());
+        extrasToDefault(b);
+        if (audioProcessor.soloBand.load() == b) audioProcessor.soloBand.store(-1);
+    }
+    multiSelectedBands.clear();
+    hoverBand = -1;
+    setBandPanelVisible(false);
+    repaint();
+}
+
+bool LoboEQ4AudioProcessorEditor::keyPressed(const juce::KeyPress& key)
+{
+    if ((key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey) && !multiSelectedBands.empty())
+    {
+        deleteBands(multiSelectedBands);
+        giveAwayKeyboardFocus();
+        return true;
+    }
+    return false; // lo demas (barra espaciadora, etc.) sigue siendo del DAW
+}
+
+void LoboEQ4AudioProcessorEditor::paintAbout(juce::Graphics& g, juce::Rectangle<int> bounds)
+{
+    g.fillAll(juce::Colour(0xb0000000));
+    const auto card = bounds.toFloat().withSizeKeepingCentre(340.0f, 210.0f);
+    juce::DropShadow(juce::Colours::black.withAlpha(0.7f), 24, { 0, 6 }).drawForRectangle(g, card.toNearestInt());
+    g.setGradientFill(juce::ColourGradient(juce::Colour(0xff2a2932), 0, card.getY(), juce::Colour(0xff17161b), 0, card.getBottom(), false));
+    g.fillRoundedRectangle(card, 14.0f);
+    g.setColour(juce::Colour(0xffeab308).withAlpha(0.7f));
+    g.drawRoundedRectangle(card.reduced(0.5f), 14.0f, 1.0f);
+
+    juce::Path wolf;
+    wolf.startNewSubPath(16, 12); wolf.lineTo(22, 22); wolf.lineTo(26, 17);
+    wolf.lineTo(30, 22); wolf.lineTo(36, 12); wolf.lineTo(33, 30);
+    wolf.lineTo(26, 35); wolf.lineTo(19, 30); wolf.closeSubPath();
+    wolf.applyTransform(wolf.getTransformToScaleToFit(card.withSizeKeepingCentre(44.0f, 50.0f).withY(card.getY() + 22.0f), true));
+    g.setColour(juce::Colours::white.withAlpha(0.95f));
+    g.strokePath(wolf, juce::PathStrokeType(2.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    auto line = [&](const juce::String& t, float y, float size, bool bold, juce::Colour c)
+    {
+        g.setColour(c);
+        g.setFont(juce::FontOptions(size, bold ? juce::Font::bold : juce::Font::plain));
+        g.drawText(t, card.withY(card.getY() + y).withHeight(size + 8.0f).toNearestInt(), juce::Justification::centred);
+    };
+    line("LOBO EQ+", 82.0f, 22.0f, true, juce::Colours::white);
+    line(juce::String::fromUTF8("Versión ") + JucePlugin_VersionString, 112.0f, 14.0f, true, juce::Colour(0xfffacc15));
+    line("Creado por", 142.0f, 12.0f, false, juce::Colour(0xff9ca3af));
+    line("Anderson El Lobo Alvarez", 158.0f, 16.0f, true, juce::Colours::white.withAlpha(0.95f));
+    line("clic para cerrar", 184.0f, 10.0f, false, juce::Colour(0xff6b7280));
 }
 
 void LoboEQ4AudioProcessorEditor::saveView()
@@ -1072,6 +1132,12 @@ void LoboEQ4AudioProcessorEditor::syncDynRow()
     scSlider.setEnabled(sc);
     scSlider.setAlpha(sc ? 1.0f : 0.35f);
     thrSlider.setAlpha(autoThrButton.getToggleState() ? 0.45f : 1.0f);
+}
+
+void LoboEQ4AudioProcessorEditor::refreshSoloButton()
+{
+    soloBandBtn.setColour(juce::TextButton::buttonColourId,
+                          audioProcessor.soloBand.load() == selectedBand ? juce::Colour(0xff38bdf8) : juce::Colour(0xff232630));
 }
 
 void LoboEQ4AudioProcessorEditor::selectBand(int band)
@@ -1471,6 +1537,13 @@ void LoboEQ4AudioProcessorEditor::runFrame()
     for (auto* sl : { &freqSlider, &gainSlider, &qSlider })
         for (auto* c : sl->getChildren())
             if (dynamic_cast<juce::Label*>(c) != nullptr) c->setAlpha(valueShown(*sl) ? 1.0f : 0.0f);
+    {
+        // respaldo por si el DAW se queda con la tecla: Supr con el mouse sobre la ventana
+        const bool down = !multiSelectedBands.empty() && isMouseOver(true) && juce::Process::isForegroundProcess()
+                       && juce::KeyPress::isKeyCurrentlyDown(juce::KeyPress::deleteKey);
+        if (down && !deleteWasDown) deleteBands(multiSelectedBands);
+        deleteWasDown = down;
+    }
     if (showBandPanel) syncTypeControls();
     if (showBandPanel && showDynSection)
     {
@@ -2453,6 +2526,7 @@ void LoboEQ4AudioProcessorEditor::resized()
     autoGainBtn.setBounds(getWidth() - 140, getHeight() - 28, 52, 22);
     outGainRect     = { float(getWidth() - 82), float(getHeight() - 28), 70.0f, 22.0f };
 
+    about.setBounds(getLocalBounds());
     const int pw = showDynSection ? 700 : 460;
     const auto o = panelOrigin();
     lastPanelOrigin = o;
@@ -2525,9 +2599,18 @@ void LoboEQ4AudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
         if (pillSlopeRect.contains(e.position)) { showPillMenu("slope", pillSlopeRect); return; }
         if (miniSoloRect.contains(e.position))
         {
-            audioProcessor.soloBand.store(audioProcessor.soloBand.load() == pillBand ? -1 : pillBand);
-            soloBandBtn.setColour(juce::TextButton::buttonColourId,
-                                  audioProcessor.soloBand.load() == pillBand ? juce::Colour(0xff38bdf8) : juce::Colour(0xff232630));
+            // clic: enciende o apaga el Solo. Arrastrar: mueve la banda escuchandola y al soltar vuelve a como estaba
+            const int b = pillBand;
+            soloBefore = audioProcessor.soloBand.load();
+            soloGrab = true;
+            soloMoved = false;
+            soloStart = e.position;
+            audioProcessor.undoManager.beginNewTransaction("Move Band");
+            dragOffset = nodePos(b) - e.position;
+            draggingBand = b;
+            holdBand(b);
+            audioProcessor.soloBand.store(b);
+            refreshSoloButton();
         }
         else if (miniBypRect.contains(e.position))
         {
@@ -2625,6 +2708,7 @@ void LoboEQ4AudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
         if (e.position.getDistanceFrom({ bx, by }) < 14.0f)
         {
             grabActive = false;
+            dragOffset = {};
             if (e.mods.isAltDown() || e.mods.isCtrlDown())
             {
                 selectBand(b);
@@ -2680,6 +2764,7 @@ void LoboEQ4AudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
                     if (auto* p = audioProcessor.apvts.getParameter(prefix + "bypassed"))  touch(p, 0.0f);
                     if (auto* p = audioProcessor.apvts.getParameter(prefix + "sc"))        touch(p, 0.0f);
                     if (auto* p = audioProcessor.apvts.getParameter(prefix + "created"))   touch(p, 1.0f);
+                    dragOffset = {};
                     draggingBand = b;
                     holdBand(b);
                     grabActive = false;
@@ -2756,7 +2841,12 @@ void LoboEQ4AudioProcessorEditor::mouseDrag(const juce::MouseEvent& e)
 
     if (draggingBand < 0) return;
     // un mouse rapido manda cientos de posiciones por segundo: se aplica la ultima, sin saturar al DAW
-    dragPos = e.position;
+    if (soloGrab && !soloMoved)
+    {
+        if (e.position.getDistanceFrom(soloStart) < 3.0f) return; // un clic con pulso no mueve nada
+        soloMoved = true;
+    }
+    dragPos = e.position + dragOffset;
     dragPending = true;
     if (juce::Time::getMillisecondCounterHiRes() - lastDragMs >= juce::jmax(7.0, paintMs * 1.5))
         moveDraggedBand(dragPos);
@@ -2918,6 +3008,14 @@ void LoboEQ4AudioProcessorEditor::mouseExit(const juce::MouseEvent&)
 void LoboEQ4AudioProcessorEditor::mouseUp(const juce::MouseEvent& e)
 {
     if (dragPending) moveDraggedBand(dragPos);
+    if (soloGrab)
+    {
+        soloGrab = false;
+        if (soloMoved) audioProcessor.soloBand.store(soloBefore);
+        else           audioProcessor.soloBand.store(soloBefore == draggingBand ? -1 : draggingBand);
+        refreshSoloButton();
+    }
+    dragOffset = {};
     releaseParams();
     if (draggingOutGain && !e.mouseWasDraggedSinceMouseDown() && e.getNumberOfClicks() < 2)
         showOutputKnob(!outKnob.isVisible());
@@ -2988,6 +3086,7 @@ void LoboEQ4AudioProcessorEditor::mouseUp(const juce::MouseEvent& e)
     if (isMarqueeSelecting)
     {
         isMarqueeSelecting = false;
+        if (!multiSelectedBands.empty()) grabKeyboardFocus(); // para que Supr llegue aqui y no al DAW
         repaint();
     }
 }

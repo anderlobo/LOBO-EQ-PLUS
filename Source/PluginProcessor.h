@@ -122,7 +122,12 @@ public:
     std::array<float, ringSize> duckRing {};
     int ringPos = 0;
     float soloMix = 0.0f, duckSmDb = 0.0f;
-    int lastSoloBand = 0, soloPlace = 0;
+    int lastSoloBand = 0, soloPlace = 0, soloFreqBand = -1;
+    float soloFreq = 1000.0f;
+    static constexpr int scDelaySize = 8192;
+    std::array<std::array<float, scDelaySize>, 2> scDelay {};
+    juce::AudioBuffer<float> scLate;
+    int scDelayPos = 0;
     std::array<float, numBands> duckEnv {};
     std::array<int, numBands> duckHold {};
     juce::AudioBuffer<float> soloBuffer;
