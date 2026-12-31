@@ -101,10 +101,28 @@ private:
     static float pointFreq(int i) { return 10.0f * std::pow(maxFreq / 10.0f, float(i) / float(numPoints - 1)); }
     static int pointIndex(float f) { return juce::jlimit(0, numPoints - 1, juce::roundToInt(std::log(f / 10.0f) / std::log(maxFreq / 10.0f) * float(numPoints - 1))); }
     std::unique_ptr<juce::dsp::FFT> anFft;
-    std::vector<float> anWork;
+    std::vector<float> anWindow, anTime, anMagA, anMagB, anWeights;
+    struct Zone { int first = 0, count = 0, offset = 0; double weight = 0.0; };
+    std::array<Zone, numPoints> anZones {};
+    std::array<double, 3> anZoneKey {};
+    std::vector<juce::dsp::Complex<float>> anIn, anOut;
+    void spectrumPair(const LoboEQ4AudioProcessor::AnalyzerRing& a, juce::uint32& lastA,
+                      const LoboEQ4AudioProcessor::AnalyzerRing& b, juce::uint32& lastB);
+
+    // ritmo de dibujo: la interfaz nunca debe dejar sin tiempo al DAW
+    void runFrame();
+    bool countedVisible = false;
+    double nextFrameMs = 0.0, lastTickMs = 0.0, lateness = 16.0, paintMs = 0.0;
+    int skippedFrames = 0;
+    std::pair<float, float> lastFoot { -1000.0f, -1.0f };
+    juce::Image backdrop;
+    std::array<float, 4> backdropKey {};
+    void drawBackdrop(juce::Graphics&);
+    struct CurveCache { std::array<float, 9> key {}; std::vector<float> db; };
+    std::array<CurveCache, LoboEQ4AudioProcessor::numBands> restCurves, moveCurves;
         juce::uint32 lastPre = 0, lastPost = 0, lastSc = 0;
     float refinePeak(float approx);
-    void updateTrace(const LoboEQ4AudioProcessor::AnalyzerRing&, juce::uint32& last, Trace&, float dt, float floorDb);
+    void updateTrace(const std::vector<float>& magnitudes, Trace&, float dt, float floorDb);
 
 
     bool hasSignal = false;
