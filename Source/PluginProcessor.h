@@ -51,6 +51,9 @@ public:
     static constexpr int specBins = specFftSize / 2 + 1;
 
     static int slopeIndexToStages(int idx);
+    struct AnalogStage { double n2, n1, n0, d2, d1, d0; };
+    static AnalogStage analogStage(int type, int slopeIdx, int stage, float q, float gainDb);
+    static double analogPower(const AnalogStage&, double x); // x = f / frecuencia de la banda
     static std::array<float, 6> makeStage(int type, int slopeIdx, int stage, double sr, float freq, float q, float gainDb);
 
     struct SharedSpectrumHub
@@ -173,19 +176,21 @@ private:
     std::array<float, specFftSize> specHann {};
     std::array<std::array<float, specFftSize>, 4> specInRing {}; // L, R, sidechain L, sidechain R
     using SpecPoints = std::array<float, numSpecPoints>;
-    std::array<SpecPoints, numBands> specEnv {}, specShape {};
-    std::array<std::array<float, 4>, numBands> specShapeKey {};
+    std::array<SpecPoints, numBands> specEnv {}, specShape {}, specGain {};
+    std::array<std::array<float, 6>, numBands> specShapeKey {};
     std::array<std::array<juce::dsp::Complex<float>, specFftSize>, 4> specData {};
     std::array<juce::dsp::Complex<float>, specFftSize> specWorkIn {};
-    // banco de campanas sin latencia: 5 colocaciones (estereo, mid, side, left, right)
-    struct SpecCell { float cur = 0, a1 = 0, a2 = 0, a3 = 0, m1 = 0; std::array<float, 2> ic1 {}, ic2 {}; bool on = false; };
+    // banco de resonadores fijos sin latencia: 5 colocaciones (estereo, mid, side, left, right)
+    static constexpr int specBlock = 32;
+    static constexpr float specQ = 6.0f;
+    struct SpecCell { float cur = 0, mid = 0, step = 0; std::array<float, 2> ic1 {}, ic2 {}; bool on = false; };
+    struct SpecCoef { float a1 = 0, a2 = 0, a3 = 0; };
     std::array<std::array<SpecCell, numSpecPoints>, 5> specCells {};
+    std::array<SpecCoef, numSpecPoints> specCoef {};
+    std::array<SpecPoints, numSpecPoints> specInverse {};
     std::array<SpecPoints, 5> specTarget {};
-    SpecPoints specG {};
-    std::array<std::array<float, 17>, numSpecPoints> specOverlap {};
-    std::array<std::array<int, numSpecPoints>, 5> specLive {};
-    std::array<int, 5> specLiveCount {};
-    int specControlCounter = 0;
+    std::array<bool, 5> specPlaceOn {};
+    int specCount = 0, specBlockPos = 0;
     bool specBusy = false;
     static float specPointFreq(int i) { return 10.0f * std::pow(2.0f, float(i) / 8.0f); }
     void prepareSpectral();

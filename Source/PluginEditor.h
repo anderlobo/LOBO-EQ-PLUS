@@ -56,7 +56,10 @@ private:
     LoboEQ4AudioProcessor& audioProcessor;
     LoboLookAndFeel lnf;
 
-    static constexpr int numPoints = 640;
+    static constexpr float maxFreq = 34000.0f; // deja sitio al nodo de 30 kHz
+    static constexpr int numPoints = 680;
+    float analyzerFloor() const { const int id = specRangeBox.getSelectedId(); return id == 1 ? -60.0f : (id == 2 ? -90.0f : -120.0f); }
+    static float traceFloor(float floorDb) { return 1.0f - 200.0f / -floorDb; } // la curva baja hasta -200 dB
     using Trace = std::array<float, numPoints>;
     juce::TextButton scaleButton { "100%" }, fullButton { "Full" };
     float uiScale = 1.0f;
@@ -66,8 +69,8 @@ private:
     int holdTimerL = 0, holdTimerR = 0;
     juce::uint32 scSeenMs = 0;
     Trace scopeData {}, preScopeData {}, scScopeData {}, grabScopeData {};
-    static float pointFreq(int i) { return 10.0f * std::pow(2000.0f, float(i) / float(numPoints - 1)); }
-    static int pointIndex(float f) { return juce::jlimit(0, numPoints - 1, juce::roundToInt(std::log(f / 10.0f) / std::log(2000.0f) * float(numPoints - 1))); }
+    static float pointFreq(int i) { return 10.0f * std::pow(maxFreq / 10.0f, float(i) / float(numPoints - 1)); }
+    static int pointIndex(float f) { return juce::jlimit(0, numPoints - 1, juce::roundToInt(std::log(f / 10.0f) / std::log(maxFreq / 10.0f) * float(numPoints - 1))); }
     std::unique_ptr<juce::dsp::FFT> anFft;
     std::vector<float> anWork;
         juce::uint32 lastPre = 0, lastPost = 0, lastSc = 0;

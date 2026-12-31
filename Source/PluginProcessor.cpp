@@ -40,68 +40,137 @@ int LoboEQ4AudioProcessor::slopeIndexToStages(int idx)
     return stages[juce::jlimit(0, 6, idx)];
 }
 
-std::array<float, 6> LoboEQ4AudioProcessor::makeStage(int type, int slopeIdx, int stage, double sr, float freq, float q, float gainDb)
+// Filtro analogico de cada etapa, con s = j * f / frecuencia de la banda
+LoboEQ4AudioProcessor::AnalogStage LoboEQ4AudioProcessor::analogStage(int type, int slopeIdx, int stage, float qIn, float gainIn)
 {
-    using AC = juce::dsp::IIR::ArrayCoefficients<float>;
     const int n = (type == 7) ? 2 : slopeIndexToStages(slopeIdx);
-    auto lin = [](float db) { return juce::Decibels::decibelsToGain(db); };
-    auto butter = [](int s, int count) { return 0.5f / std::cos(float(2 * s + 1) * juce::MathConstants<float>::pi / float(4 * count)); };
-    freq = juce::jlimit(10.0f, float(sr) * 0.45f, freq);
+    const double pi = juce::MathConstants<double>::pi, q = double(qIn), gainDb = double(gainIn);
+    auto butter = [pi](int s, int count) { return 0.5 / std::cos(double(2 * s + 1) * pi / double(4 * count)); };
+    auto shelf = [](bool low, double sq, double db) -> AnalogStage
+    {
+        const double A = std::pow(10.0, db / 40.0), r = std::sqrt(A) / sq;
+        return low ? AnalogStage { A, A * r, A * A, A, r, 1.0 }
+                   : AnalogStage { A * A, A * r, A, 1.0, r, A };
+    };
 
     if (type == 3 || type == 4)
     {
         if (slopeIdx == 0)
-        {
-            const auto c = type == 3 ? AC::makeFirstOrderHighPass(sr, freq) : AC::makeFirstOrderLowPass(sr, freq);
-            return { c[0], c[1], 0.0f, c[2], c[3], 0.0f };
-        }
-        float sq = butter(stage, n);
-        if (stage == 0) sq *= q;
-        return type == 3 ? AC::makeHighPass(sr, freq, sq) : AC::makeLowPass(sr, freq, sq);
+            return type == 3 ? AnalogStage { 0.0, 1.0, 0.0, 0.0, 1.0, 1.0 } : AnalogStage { 0.0, 0.0, 1.0, 0.0, 1.0, 1.0 };
+        const double sq = butter(stage, n) * (stage == 0 ? q : 1.0);
+        return type == 3 ? AnalogStage { 1.0, 0.0, 0.0, 1.0, 1.0 / sq, 1.0 } : AnalogStage { 0.0, 0.0, 1.0, 1.0, 1.0 / sq, 1.0 };
     }
     if (type == 1 || type == 2) // shelf de orden alto real
     {
-        float sq = n > 1 ? butter(stage, n) : q * 0.707f;
-        if (n > 1 && stage == 0) sq *= q;
-        return type == 1 ? AC::makeLowShelf(sr, freq, sq, lin(gainDb / float(n)))
-                         : AC::makeHighShelf(sr, freq, sq, lin(gainDb / float(n)));
+        const double sq = n > 1 ? butter(stage, n) * (stage == 0 ? q : 1.0) : q * 0.707;
+        return shelf(type == 1, sq, gainDb / double(n));
     }
-    if (type == 5) return AC::makeNotch(sr, freq, q);
-    if (type == 6) return AC::makeBandPass(sr, freq, q);
+    if (type == 5) return { 1.0, 0.0, 1.0, 1.0, 1.0 / q, 1.0 };
+    if (type == 6) return { 0.0, 1.0 / q, 0.0, 1.0, 1.0 / q, 1.0 };
     if (type == 7)
     {
-        const float tq = juce::jlimit(0.25f, 1.5f, q * 0.65f);
-        return stage == 0 ? AC::makeLowShelf(sr, freq, tq, lin(-gainDb * 0.5f))
-                          : AC::makeHighShelf(sr, freq, tq, lin(gainDb * 0.5f));
+        const double tq = juce::jlimit(0.25, 1.5, q * 0.65);
+        return stage == 0 ? shelf(true, tq, -gainDb * 0.5) : shelf(false, tq, gainDb * 0.5);
     }
-    if (type == 8) return AC::makeAllPass(sr, freq, q);
-    if (n < 2) return AC::makePeakFilter(sr, freq, q, lin(gainDb));
+    if (type == 8) return { 1.0, -1.0 / q, 1.0, 1.0, 1.0 / q, 1.0 };
 
-    // campana de orden alto: shelf Butterworth llevado a pasabanda (una biquad por etapa)
-    using Cx = std::complex<double>;
-    const double pi = juce::MathConstants<double>::pi;
-    const double octaves = 2.0 * std::asinh(0.5 / double(q)) / std::log(2.0);
-    const double width = juce::jlimit(1.0e-4, 0.9 * pi,
-        2.0 * pi * double(freq) * (std::pow(2.0, octaves * 0.5) - std::pow(2.0, -octaves * 0.5)) / sr);
-    const double W = std::tan(width * 0.5), cw = std::cos(2.0 * pi * double(freq) / sr);
-    const double g = std::sqrt(std::pow(10.0, double(gainDb) / (20.0 * n)));
-
+    // campana: shelf Butterworth llevado a pasabanda (una biquad por etapa)
+    const double g = std::pow(10.0, gainDb / (40.0 * n)), B = 1.0 / q;
     if (stage >= 2 * (n / 2)) // polo real cuando el numero de etapas es impar
-        return { float(1.0 + g * W), float(-2.0 * cw), float(1.0 - g * W),
-                 float(1.0 + W / g), float(-2.0 * cw), float(1.0 - W / g) };
+        return { 1.0, B * g, 1.0, 1.0, B / g, 1.0 };
 
+    using Cx = std::complex<double>;
     const Cx proto = std::polar(1.0, pi * 0.5 + pi * double(2 * (stage / 2) + 1) / double(2 * n));
     auto root = [&](Cx r)
     {
-        const Cx d = std::sqrt(Cx(cw * cw - 1.0) + r * r * W * W);
-        const Cx u = (cw + d) / (1.0 - r * W), v = (cw - d) / (1.0 - r * W);
-        const bool uFirst = std::abs(std::arg(u)) < std::abs(std::arg(v));
-        return (uFirst == (stage % 2 == 0)) ? u : v;
+        const Cx d = std::sqrt(r * r * B * B - 4.0);
+        const Cx u = 0.5 * (r * B + d), v = 0.5 * (r * B - d);
+        return ((std::abs(u) >= std::abs(v)) == (stage % 2 == 0)) ? u : v;
     };
     const Cx zero = root(proto * g), pole = root(proto / g);
-    const double k = std::abs((1.0 - proto * g * W) / (1.0 - proto / g * W));
-    return { float(k), float(-2.0 * k * zero.real()), float(k * std::norm(zero)),
-             1.0f, float(-2.0 * pole.real()), float(std::norm(pole)) };
+    return { 1.0, -2.0 * zero.real(), std::norm(zero), 1.0, -2.0 * pole.real(), std::norm(pole) };
+}
+
+double LoboEQ4AudioProcessor::analogPower(const AnalogStage& h, double x)
+{
+    const double x2 = x * x;
+    const double nr = h.n0 - h.n2 * x2, ni = h.n1 * x, dr = h.d0 - h.d2 * x2, di = h.d1 * x;
+    return (nr * nr + ni * ni) / juce::jmax(1.0e-300, dr * dr + di * di);
+}
+
+// Pasa la etapa a digital copiando la curva analogica tambien cerca de Nyquist y por encima
+// (la transformada bilineal aplastaba los agudos y no podia llegar a 30 kHz).
+std::array<float, 6> LoboEQ4AudioProcessor::makeStage(int type, int slopeIdx, int stage, double sr, float freq, float q, float gainDb)
+{
+    const double pi = juce::MathConstants<double>::pi;
+    auto h = analogStage(type, slopeIdx, stage, q, gainDb);
+    // campanas y shelves: se disena el lado mas resonante y, si es el numerador, se invierte al final
+    const bool flip = (type <= 2 || type == 7) && h.n1 / h.n2 < h.d1 / h.d2;
+    if (flip) { std::swap(h.n2, h.d2); std::swap(h.n1, h.d1); std::swap(h.n0, h.d0); }
+    const double w0 = 2.0 * pi * juce::jlimit(5.0, 60000.0, double(freq)) / sr;
+
+    double a1 = 0.0, a2 = 0.0;
+    if (h.d2 == 0.0)
+        a1 = -std::exp(-w0 * h.d0 / h.d1);
+    else
+    {
+        const double m = -0.5 * h.d1 / h.d2, disc = m * m - h.d0 / h.d2;
+        if (disc < 0.0)
+        {
+            a1 = -2.0 * std::exp(m * w0) * std::cos(juce::jmin(pi, std::sqrt(-disc) * w0));
+            a2 = std::exp(2.0 * m * w0);
+        }
+        else
+        {
+            const double z1 = std::exp((m + std::sqrt(disc)) * w0), z2 = std::exp((m - std::sqrt(disc)) * w0);
+            a1 = -(z1 + z2);
+            a2 = z1 * z2;
+        }
+    }
+    auto out = [&](double b0, double b1, double b2) -> std::array<float, 6>
+    {
+        std::array<double, 6> k { b0, b1, b2, 1.0, a1, a2 };
+        if (flip) k = { 1.0 / b0, a1 / b0, a2 / b0, 1.0, b1 / b0, b2 / b0 };
+        std::array<float, 6> f {};
+        for (size_t i = 0; i < 6; ++i) f[i] = float(k[i]);
+        while (h.d2 != 0.0 && f[4] <= -(1.0f + f[5])) f[4] = std::nextafter(f[4], 0.0f); // redondeo en graves extremos
+        return f;
+    };
+
+    if (type == 8) return out(a2, a1, 1.0);
+
+    const double A0 = (1.0 + a1 + a2) * (1.0 + a1 + a2), A1 = (1.0 - a1 + a2) * (1.0 - a1 + a2), A2 = -4.0 * a2;
+    // punto de ajuste: la resonancia de la etapa; en shelves muy resonantes, el valle opuesto
+    const bool sharpShelf = (type == 1 || type == 2) && h.n1 * h.n1 < h.n0 * h.n2 && w0 * std::sqrt(h.n0 / h.n2) < 0.55 * pi;
+    // limite del ajuste en agudos: alto en bandas estrechas (para no perder el pico), menor en las anchas
+    const double narrow = h.d2 == 0.0 ? 0.0 : 1.0 - juce::jlimit(0.0, 1.0, h.d1 / std::sqrt(h.d0 * h.d2) / 0.7);
+    const double above = juce::jlimit(0.0, 1.0, (w0 / pi - 0.95) * 4.0);
+    const double cap = type == 3 ? 0.8 : type == 6 ? 0.45 + 0.5 * narrow * (1.0 - above)
+                     : 0.67 + 0.28 * (type == 5 ? 1.0 : narrow) * (1.0 - above);
+    const double wm = juce::jmin(h.d2 == 0.0 ? w0 : w0 * std::sqrt(sharpShelf ? h.n0 / h.n2 : h.d0 / h.d2), cap * pi);
+    const double p1 = std::pow(std::sin(wm * 0.5), 2.0), p0 = 1.0 - p1, p2 = 4.0 * p0 * p1;
+    const double mid = analogPower(h, wm / w0) * (A0 * p0 + A1 * p1 + A2 * p2);
+
+    if (type == 3) // corte de graves: ceros exactos en 0 Hz
+    {
+        if (h.d2 == 0.0)
+        {
+            const double k = std::sqrt(mid / (4.0 * p1));
+            return out(k, -k, 0.0);
+        }
+        const double k = std::sqrt(mid) / (4.0 * p1);
+        return out(k, -2.0 * k, k);
+    }
+
+    const double B0 = analogPower(h, 0.0) * A0, B1 = analogPower(h, pi / w0) * A1;
+    if (h.d2 == 0.0)
+        return out(0.5 * (std::sqrt(B0) + std::sqrt(B1)), 0.5 * (std::sqrt(B0) - std::sqrt(B1)), 0.0);
+    const double W = 0.5 * (std::sqrt(B0) + std::sqrt(B1));
+    // al invertir, estos ceros pasan a ser polos: nunca con menos amortiguacion que la mitad de la analogica
+    const double damp = flip ? 0.5 * std::tanh(0.5 * w0 * h.n1 / h.n2) : 0.0;
+    const double B2 = juce::jmax(-W * W * (1.0 - damp * damp), (mid - B0 * p0 - B1 * p1) / p2);
+    const double b0 = 0.5 * (W + std::sqrt(W * W + B2));
+    return out(b0, 0.5 * (std::sqrt(B0) - std::sqrt(B1)), b0 > 1.0e-30 ? -B2 / (4.0 * b0) : 0.0);
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout LoboEQ4AudioProcessor::createParameterLayout()
@@ -131,7 +200,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout LoboEQ4AudioProcessor::creat
 
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "freq", "B" + juce::String(i + 1) + " Freq",
-            juce::NormalisableRange<float>(10.0f, 20000.0f, 0.1f, 0.25f), 1000.0f));
+            juce::NormalisableRange<float>(10.0f, 30000.0f, 0.1f, 0.25f), 1000.0f,
+            juce::AudioParameterFloatAttributes().withStringFromValueFunction(
+                [](float v, int) { return juce::String(v, v < 1000.0f ? 1 : 0); })));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "gain", "B" + juce::String(i + 1) + " Gain",
             juce::NormalisableRange<float>(-30.0f, 30.0f, 0.05f), 0.0f));
@@ -312,7 +383,7 @@ void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBu
         }
 
         float freq     = B.freq->load();
-        float safeFreq = juce::jmin(freq, float(activeFilterSampleRate) * 0.45f);
+        float safeFreq = freq; // makeStage admite frecuencias por encima de Nyquist
         float gainDb   = B.gain->load();
         float q        = B.q->load();
         float dynRange = B.dyn->load();
@@ -361,7 +432,7 @@ void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBu
             {
                 float detQ = juce::jlimit(0.5f, 16.0f, q * 1.5f);
                 *detectorFilters[i].coefficients = juce::dsp::IIR::ArrayCoefficients<float>::makeBandPass(
-                    currentSampleRate, safeFreq, detQ);
+                    currentSampleRate, juce::jmin(safeFreq, float(currentSampleRate) * 0.45f), detQ);
                 juce::dsp::AudioBlock<float> detBlock(detectorBuffer.getArrayOfWritePointers(), 1, size_t(numSamples));
                 juce::dsp::ProcessContextReplacing<float> detCtx(detBlock);
                 detectorFilters[i].process(detCtx);
@@ -843,62 +914,74 @@ void LoboEQ4AudioProcessor::prepareSpectral()
     for (int n = 0; n < specFftSize; ++n)
         specHann[size_t(n)] = 0.5f * (1.0f - std::cos(2.0f * juce::MathConstants<float>::pi * float(n) / float(specFftSize)));
     for (auto& e : specEnv) e.fill(0.0f);
+    for (auto& e : specGain) e.fill(0.0f);
     for (auto& t : specTarget) t.fill(0.0f);
     for (auto& k : specShapeKey) k.fill(-1.0f);
     specCells = {};
-    specLiveCount.fill(0);
-    specWritePos = specHopCounter = specControlCounter = 0;
+    specBlockPos = specWritePos = specHopCounter = 0;
     specBusy = false;
 
-    const double sr = currentSampleRate;
-    for (int i = 0; i < numSpecPoints; ++i)
+    const double sr = currentSampleRate, pi = juce::MathConstants<double>::pi;
+    specCount = 0;
+    while (specCount < numSpecPoints && double(specPointFreq(specCount)) < sr * 0.45) ++specCount;
+    for (int i = 0; i < specCount; ++i)
     {
-        specG[size_t(i)] = float(std::tan(juce::MathConstants<double>::pi * juce::jmin(double(specPointFreq(i)), sr * 0.45) / sr));
+        const float g = float(std::tan(pi * double(specPointFreq(i)) / sr)), k = 1.0f / specQ;
+        auto& c = specCoef[size_t(i)];
+        c.a1 = 1.0f / (1.0f + g * (g + k));
+        c.a2 = g * c.a1;
+        c.a3 = g * c.a2;
     }
-    // cuanto suma cada campana vecina (para que varias juntas no se acumulen de mas)
-    for (int i = 0; i < numSpecPoints; ++i)
-        for (int o = -8; o <= 8; ++o)
+
+    // Lo que cada resonador aporta en cada punto; su inversa da los pesos exactos para una curva deseada
+    const int n = specCount;
+    std::vector<double> m(size_t(n * n * 2), 0.0);
+    auto at = [&](int r, int c) -> double& { return m[size_t(r * n * 2 + c)]; };
+    for (int r = 0; r < n; ++r)
+    {
+        for (int c = 0; c < n; ++c)
         {
-            const int j = i + o;
-            float v = 0.0f;
-            if (j >= 0 && j < numSpecPoints)
-            {
-                const auto co = juce::dsp::IIR::ArrayCoefficients<float>::makePeakFilter(sr,
-                    juce::jmin(specPointFreq(j), float(sr * 0.45)), 7.0f, juce::Decibels::decibelsToGain(-12.0f));
-                const double w = juce::MathConstants<double>::twoPi * juce::jmin(double(specPointFreq(i)), sr * 0.45) / sr;
-                const std::complex<double> z1 = std::polar(1.0, -w), z2 = z1 * z1;
-                const double mag = std::abs(double(co[0]) + double(co[1]) * z1 + double(co[2]) * z2)
-                                 / std::abs(double(co[3]) + double(co[4]) * z1 + double(co[5]) * z2);
-                v = float(20.0 * std::log10(mag) / -12.0);
-            }
-            specOverlap[size_t(i)][size_t(o + 8)] = v;
+            const double x = double(specQ) * (std::tan(pi * double(specPointFreq(r)) / sr) / std::tan(pi * double(specPointFreq(c)) / sr)
+                                            - std::tan(pi * double(specPointFreq(c)) / sr) / std::tan(pi * double(specPointFreq(r)) / sr));
+            at(r, c) = 1.0 / (1.0 + x * x) + (r == c ? 0.02 : 0.0);
         }
+        at(r, n + r) = 1.0;
+    }
+    for (int p = 0; p < n; ++p) // Gauss-Jordan (matriz definida positiva)
+    {
+        const double inv = 1.0 / at(p, p);
+        for (int c = 0; c < n * 2; ++c) at(p, c) *= inv;
+        for (int r = 0; r < n; ++r)
+            if (const double f = at(r, p); r != p && f != 0.0)
+                for (int c = 0; c < n * 2; ++c) at(r, c) -= f * at(p, c);
+    }
+    for (int r = 0; r < n; ++r)
+        for (int c = 0; c < n; ++c)
+            specInverse[size_t(r)][size_t(c)] = float(at(r, n + c));
 }
 
+// Los resonadores son fijos y solo cambia, en rampa, cuanto se suma de cada uno al audio original.
+// Asi mover la ganancia no los hace sonar por si mismos.
 void LoboEQ4AudioProcessor::updateSpecCells()
 {
-    const float a = 1.0f - std::exp(-16.0f / float(currentSampleRate * 0.02));
+    const float a = 1.0f - std::exp(-float(specBlock) / float(currentSampleRate * 0.012));
     specBusy = false;
     for (size_t p = 0; p < 5; ++p)
     {
-        int count = 0;
-        for (size_t i = 0; i < numSpecPoints; ++i)
+        specPlaceOn[p] = false;
+        for (int i = 0; i < specCount; ++i)
         {
-            auto& cell = specCells[p][i];
-            const float target = specTarget[p][i];
-            if (!cell.on && std::abs(target) < 0.05f) continue;
-            cell.cur += a * (target - cell.cur);
-            if (std::abs(target) < 0.05f && std::abs(cell.cur) < 0.01f) { cell = {}; continue; }
+            auto& cell = specCells[p][size_t(i)];
+            const float target = specTarget[p][size_t(i)];
+            if (!cell.on && std::abs(target) < 1.0e-4f) continue;
+            if (std::abs(target) < 1.0e-4f && std::abs(cell.cur) < 1.0e-5f && std::abs(cell.mid) < 1.0e-5f) { cell = {}; continue; }
             cell.on = true;
-            const float A = std::pow(10.0f, cell.cur / 40.0f), k = 1.0f / (7.0f * A), g = specG[i];
-            cell.a1 = 1.0f / (1.0f + g * (g + k));
-            cell.a2 = g * cell.a1;
-            cell.a3 = g * cell.a2;
-            cell.m1 = k * (A * A - 1.0f);
-            specLive[p][size_t(count++)] = int(i);
+            cell.mid += a * (target - cell.mid);
+            const float next = cell.cur + a * (cell.mid - cell.cur);
+            cell.step = (next - cell.cur) / float(specBlock);
+            specPlaceOn[p] = true;
         }
-        specLiveCount[p] = count;
-        specBusy = specBusy || count > 0;
+        specBusy = specBusy || specPlaceOn[p];
     }
 }
 
@@ -907,58 +990,88 @@ void LoboEQ4AudioProcessor::runSpectral(float* l, float* r, const float* sl, con
     if (!active)
         for (auto& t : specTarget) t.fill(0.0f);
 
-    for (int i = 0; i < num; ++i)
+    for (int done = 0; done < num;)
     {
-        const size_t at = size_t(specWritePos);
-        specInRing[0][at] = l[i];
-        specInRing[1][at] = r != nullptr ? r[i] : l[i];
-        specInRing[2][at] = sl != nullptr ? sl[i] : 0.0f;
-        specInRing[3][at] = sr != nullptr ? sr[i] : 0.0f;
-        specWritePos = (specWritePos + 1) & (specFftSize - 1);
-        if (++specHopCounter >= specHopSize)
+        if (specBlockPos == 0 && (active || specBusy)) updateSpecCells();
+        const int n = juce::jmin(num - done, specBlock - specBlockPos);
+        float* x[2] = { l + done, r != nullptr ? r + done : nullptr };
+
+        for (int i = 0; i < n; ++i)
+        {
+            const size_t at = size_t(specWritePos);
+            specInRing[0][at] = x[0][i];
+            specInRing[1][at] = x[1] != nullptr ? x[1][i] : x[0][i];
+            specInRing[2][at] = sl != nullptr ? sl[done + i] : 0.0f;
+            specInRing[3][at] = sr != nullptr ? sr[done + i] : 0.0f;
+            specWritePos = (specWritePos + 1) & (specFftSize - 1);
+        }
+
+        if (specBusy)
+        {
+            const float k = 1.0f / specQ;
+            auto run = [&](size_t p, float* data, int ch, bool last)
+            {
+                if (data == nullptr || !specPlaceOn[p]) return;
+                std::array<float, specBlock> in, add {};
+                std::copy(data, data + n, in.begin());
+                for (int i = 0; i < specCount; ++i)
+                {
+                    auto& c = specCells[p][size_t(i)];
+                    if (!c.on) continue;
+                    const auto& co = specCoef[size_t(i)];
+                    float s1 = c.ic1[size_t(ch)], s2 = c.ic2[size_t(ch)], w = c.cur * k;
+                    const float dw = c.step * k;
+                    for (int t = 0; t < n; ++t)
+                    {
+                        const float v3 = in[size_t(t)] - s2;
+                        const float v1 = co.a1 * s1 + co.a2 * v3;
+                        const float v2 = s2 + co.a2 * s1 + co.a3 * v3;
+                        s1 = 2.0f * v1 - s1;
+                        s2 = 2.0f * v2 - s2;
+                        add[size_t(t)] += w * v1;
+                        w += dw;
+                    }
+                    c.ic1[size_t(ch)] = s1;
+                    c.ic2[size_t(ch)] = s2;
+                    if (last) c.cur += c.step * float(n);
+                }
+                for (int t = 0; t < n; ++t) data[t] += add[size_t(t)];
+            };
+            const bool stereo = x[1] != nullptr;
+            run(0, x[0], 0, !stereo);
+            run(0, x[1], 1, true);
+            if (stereo && (specPlaceOn[1] || specPlaceOn[2]))
+            {
+                for (int t = 0; t < n; ++t)
+                {
+                    const float m = 0.5f * (x[0][t] + x[1][t]), d = 0.5f * (x[0][t] - x[1][t]);
+                    x[0][t] = m; x[1][t] = d;
+                }
+                run(1, x[0], 0, true);
+                run(2, x[1], 0, true);
+                for (int t = 0; t < n; ++t)
+                {
+                    const float m = x[0][t], d = x[1][t];
+                    x[0][t] = m + d; x[1][t] = m - d;
+                }
+            }
+            run(3, x[0], 0, true);
+            run(4, x[1], 0, true);
+        }
+
+        done += n;
+        specBlockPos = (specBlockPos + n) % specBlock;
+        specHopCounter += n;
+        if (specHopCounter >= specHopSize) // specHopSize es multiplo de specBlock
         {
             specHopCounter = 0;
             if (active) processSpectralFrame(r != nullptr, sl != nullptr);
-            else for (auto& band : currentSpecSliceDb) for (auto& v : band) v.store(0.0f, std::memory_order_relaxed);
-        }
-        if (++specControlCounter >= 16)
-        {
-            specControlCounter = 0;
-            if (active || specBusy) updateSpecCells();
-        }
-        if (!specBusy) continue;
-
-        auto run = [this](size_t p, float x, int ch)
-        {
-            for (int n = 0; n < specLiveCount[p]; ++n)
+            else
             {
-                auto& c = specCells[p][size_t(specLive[p][size_t(n)])];
-                float& s1 = c.ic1[size_t(ch)];
-                float& s2 = c.ic2[size_t(ch)];
-                const float v3 = x - s2;
-                const float v1 = c.a1 * s1 + c.a2 * v3;
-                const float v2 = s2 + c.a2 * s1 + c.a3 * v3;
-                s1 = 2.0f * v1 - s1;
-                s2 = 2.0f * v2 - s2;
-                x += c.m1 * v1;
+                for (auto& e : specGain) e.fill(0.0f);
+                for (auto& band : currentSpecSliceDb) for (auto& v : band) v.store(0.0f, std::memory_order_relaxed);
             }
-            return x;
-        };
-        float left = run(0, l[i], 0);
-        if (r == nullptr)
-        {
-            l[i] = run(3, left, 0);
-            continue;
         }
-        float right = run(0, r[i], 1);
-        if (specLiveCount[1] + specLiveCount[2] > 0)
-        {
-            const float m = run(1, 0.5f * (left + right), 0), s = run(2, 0.5f * (left - right), 0);
-            left = m + s;
-            right = m - s;
-        }
-        l[i] = run(3, left, 0);
-        r[i] = run(4, right, 1);
     }
 }
 
@@ -990,26 +1103,29 @@ void LoboEQ4AudioProcessor::processSpectralFrame(bool stereo, bool haveSC)
                || (haveSC && B.sc->load() > 0.5f && B.duck->load() > 0.5f)
                || type > 2 || std::abs(range) <= 0.05f))
         {
-            const std::array<float, 4> key { B.freq->load(), B.q->load(), float(type), B.slope->load() };
+            const std::array<float, 6> key { B.freq->load(), B.q->load(), float(type), B.slope->load(), B.gain->load(), range };
             auto& shape = specShape[size_t(b)];
             if (key != specShapeKey[size_t(b)])
             {
                 specShapeKey[size_t(b)] = key;
-                std::array<double, numSpecPoints> mag;
-                mag.fill(1.0);
+                std::array<double, numSpecPoints> ratio;
+                ratio.fill(1.0);
                 for (int st = 0; st < slopeIndexToStages(int(key[3])); ++st)
                 {
-                    const auto co = makeStage(type, int(key[3]), st, currentSampleRate, key[0], key[1], 12.0f);
+                    const auto rest = analogStage(type, int(key[3]), st, key[1], key[4]);
+                    const auto full = analogStage(type, int(key[3]), st, key[1], key[4] + range);
                     for (int i = 0; i < numSpecPoints; ++i)
                     {
-                        const double w = juce::MathConstants<double>::twoPi * juce::jmin(double(specPointFreq(i)), currentSampleRate * 0.45) / currentSampleRate;
-                        const std::complex<double> z1 = std::polar(1.0, -w), z2 = z1 * z1;
-                        mag[size_t(i)] *= std::abs(double(co[0]) + double(co[1]) * z1 + double(co[2]) * z2)
-                                        / std::abs(double(co[3]) + double(co[4]) * z1 + double(co[5]) * z2);
+                        const double x = double(specPointFreq(i)) / double(key[0]);
+                        ratio[size_t(i)] *= analogPower(full, x) / analogPower(rest, x);
                     }
                 }
-                for (int i = 0; i < numSpecPoints; ++i)
-                    shape[size_t(i)] = juce::jlimit(0.0f, 1.0f, float(20.0 * std::log10(mag[size_t(i)]) / 12.0));
+                for (int i = 0; i < numSpecPoints; ++i) // sin las colas: actua solo dentro de la banda
+                {
+                    const float full = juce::jlimit(0.0f, 1.0f, float(10.0 * std::log10(ratio[size_t(i)])) / range);
+                    const float t = juce::jmax(0.0f, (full - 0.12f) / 0.88f);
+                    shape[size_t(i)] = t * t * (3.0f - 2.0f * t);
+                }
             }
 
             const bool useSC = B.sc->load() > 0.5f && haveSC;
@@ -1027,16 +1143,27 @@ void LoboEQ4AudioProcessor::processSpectralFrame(bool stereo, bool haveSC)
             SpecPoints level {};
             for (int i = 0; i < numSpecPoints; ++i)
             {
-                const float f = specPointFreq(i);
-                const float lo = f * 0.9576f / binHz, hi = f * 1.0443f / binHz;
+                // energia media de la zona: con el bin mas alto, el aire y las eses hacian saltar los filtros
+                const float pos = specPointFreq(i) / binHz, half = pos * 0.0905f;
                 float m = 0.0f;
-                for (int k = juce::jmax(1, int(std::ceil(lo))); k <= juce::jmin(specBins - 2, int(hi)); ++k)
-                    m = juce::jmax(m, magAt(k));
-                if (int(std::ceil(lo)) > int(hi)) // en graves hay menos de un bin por punto
+                if (pos + half < float(specBins - 2))
                 {
-                    const float pos = juce::jlimit(1.0f, float(specBins - 3), f / binHz);
-                    const int k = int(pos);
-                    m = magAt(k) + (magAt(k + 1) - magAt(k)) * (pos - float(k));
+                    if (half > 1.5f)
+                    {
+                        float acc = 0.0f;
+                        for (int k = juce::jmax(1, int(std::ceil(pos - half))); k <= int(pos + half); ++k)
+                        {
+                            const float a = magAt(k);
+                            acc += a * a * (0.5f + 0.5f * std::cos(juce::MathConstants<float>::pi * (float(k) - pos) / half));
+                        }
+                        m = std::sqrt(acc / 1.5f);
+                    }
+                    else // en graves hay menos de un bin por punto
+                    {
+                        const float at = juce::jmax(1.0f, pos);
+                        const int k = int(at);
+                        m = magAt(k) + (magAt(k + 1) - magAt(k)) * (at - float(k));
+                    }
                 }
                 float& e = specEnv[size_t(b)][size_t(i)];
                 e = m > e ? e * aC + m * (1.0f - aC) : e * rC + m * (1.0f - rC);
@@ -1048,7 +1175,8 @@ void LoboEQ4AudioProcessor::processSpectralFrame(bool stereo, bool haveSC)
             SpecPoints raw {};
             for (int i = 0; i < numSpecPoints; ++i)
             {
-                if (shape[size_t(i)] < 0.02f || level[size_t(i)] < -78.0f) continue;
+                const float awake = juce::jlimit(0.0f, 1.0f, (level[size_t(i)] + 84.0f) / 12.0f);
+                if (awake <= 0.0f) continue;
                 const float f = specPointFreq(i);
                 // el entorno abarca como minimo 6 bins a cada lado (graves)
                 const int down = int(std::floor(8.0f * std::log2(juce::jmax(10.0f, f - 6.0f * binHz) / 10.0f)));
@@ -1058,22 +1186,29 @@ void LoboEQ4AudioProcessor::processSpectralFrame(bool stereo, bool haveSC)
                 for (int n = lo; n <= hi; ++n) around += juce::jmax(-80.0f, level[size_t(n)]);
                 around /= float(hi - lo + 1);
                 const float over = juce::jlimit(0.0f, 1.0f, (level[size_t(i)] - around - margin + 3.0f) / span);
-                raw[size_t(i)] = over * over * (3.0f - 2.0f * over);
+                raw[size_t(i)] = awake * over * over * (3.0f - 2.0f * over);
             }
             const float reach = 0.3f + 2.7f * d;
+            SpecPoints wide {};
+            for (int i = 0; i < numSpecPoints; ++i)
+                for (int o = -3; o <= 3; ++o)
+                    if (const int j = i + o; j >= 0 && j < numSpecPoints)
+                        wide[size_t(i)] = juce::jmax(wide[size_t(i)], raw[size_t(j)] * juce::jlimit(0.0f, 1.0f, 1.0f - float(std::abs(o)) / (reach + 0.5f)));
+            const float up = 1.0f - std::exp(-1.0f / (hopRate * 0.012f)), down = 1.0f - std::exp(-1.0f / (hopRate * 0.050f));
             for (int i = 0; i < numSpecPoints; ++i)
             {
-                float m = 0.0f;
-                for (int o = -3; o <= 3; ++o)
-                {
-                    const int j = i + o;
-                    if (j >= 0 && j < numSpecPoints)
-                        m = juce::jmax(m, raw[size_t(j)] * juce::jlimit(0.0f, 1.0f, 1.0f - float(std::abs(o)) / (reach + 0.5f)));
-                }
-                g[size_t(i)] = range * shape[size_t(i)] * m;
-                sum[size_t(place)][size_t(i)] += g[size_t(i)];
+                // curva continua entre zonas vecinas: sin picos aislados que suenen como silbidos
+                auto w = [&](int o) { return wide[size_t(juce::jlimit(0, numSpecPoints - 1, i + o))]; };
+                const float soft = 0.375f * w(0) + 0.25f * (w(-1) + w(1)) + 0.0625f * (w(-2) + w(2));
+                const float want = range * shape[size_t(i)] * soft;
+                float& now = specGain[size_t(b)][size_t(i)];
+                now += (std::abs(want) > std::abs(now) ? up : down) * (want - now);
+                g[size_t(i)] = now;
+                sum[size_t(place)][size_t(i)] += now;
             }
         }
+        else
+            specGain[size_t(b)].fill(0.0f);
         for (int sl = 0; sl < numSpecSlices; ++sl)
         {
             const float f = 10.0f * std::pow(2000.0f, float(sl) / float(numSpecSlices - 1));
@@ -1085,13 +1220,21 @@ void LoboEQ4AudioProcessor::processSpectralFrame(bool stereo, bool haveSC)
     }
 
     for (size_t p = 0; p < 5; ++p)
-        for (int i = 0; i < numSpecPoints; ++i)
+    {
+        SpecPoints lin {};
+        bool any = false;
+        for (int i = 0; i < specCount; ++i)
         {
-            const float want = juce::jlimit(-30.0f, 30.0f, sum[p][size_t(i)]);
-            float total = 0.0f;
-            for (int o = -8; o <= 8; ++o)
-                if (i + o >= 0 && i + o < numSpecPoints)
-                    total += specOverlap[size_t(i)][size_t(o + 8)] * std::abs(juce::jlimit(-30.0f, 30.0f, sum[p][size_t(i + o)]));
-            specTarget[p][size_t(i)] = total > 0.01f ? want * juce::jmin(1.0f, std::abs(want) / total) : 0.0f;
+            const float db = juce::jlimit(-30.0f, 30.0f, sum[p][size_t(i)]);
+            lin[size_t(i)] = juce::Decibels::decibelsToGain(db) - 1.0f;
+            any = any || std::abs(db) > 0.01f;
         }
+        for (int i = 0; i < specCount; ++i)
+        {
+            float acc = 0.0f;
+            if (any)
+                for (int j = 0; j < specCount; ++j) acc += specInverse[size_t(i)][size_t(j)] * lin[size_t(j)];
+            specTarget[p][size_t(i)] = acc;
+        }
+    }
 }
