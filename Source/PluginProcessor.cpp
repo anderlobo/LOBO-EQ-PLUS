@@ -311,7 +311,7 @@ void LoboEQ4AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock
     specWritePos = 0;
     linKernel.assign(size_t(maxLinPaths * 4 * linFftSize), {});
     linOut.assign(size_t(maxLinPaths * 2 * linHopSize), 0.0f);
-    linTail.assign(linOut.size(), 0.0f);
+    linTail.assign(size_t(maxLinPaths * 2 * linTailSize), 0.0f);
     linRest.assign(size_t(numBands * linBins), 1.0f);
     linFull.assign(linRest.size(), 1.0f);
     linWeight.assign(size_t(numBands * linWeightSize), 0.0f);
@@ -436,14 +436,14 @@ void LoboEQ4AudioProcessor::updateLinearPhaseKernels(bool force)
         for (int p = 1; p < linPathCount; ++p)
         {
             const float w = linPathWeight(p, linClock);
-            for (int n = 0; n < 2 * linHopSize; ++n)
+            for (int n = 0; n < 2 * linTailSize; ++n)
             {
-                linTail[size_t(n)] += w * linTail[size_t(p * 2 * linHopSize + n)];
-                linTail[size_t(p * 2 * linHopSize + n)] = 0.0f;
+                linTail[size_t(n)] += w * linTail[size_t(p * 2 * linTailSize + n)];
+                linTail[size_t(p * 2 * linTailSize + n)] = 0.0f;
             }
         }
         for (int p = linPathCount; p < count; ++p)
-            std::fill_n(linTail.begin() + p * 2 * linHopSize, 2 * linHopSize, 0.0f);
+            std::fill_n(linTail.begin() + p * 2 * linTailSize, 2 * linTailSize, 0.0f);
     }
     linPaths = next;
     linPathCount = count;
@@ -540,14 +540,19 @@ void LoboEQ4AudioProcessor::processLinear(float* l, float* r, int num)
                 }
             linFFT.perform(linWorkOut.data(), linWorkIn.data(), true);
             float* out = linOut.data() + p * 2 * linHopSize;
-            float* tail = linTail.data() + p * 2 * linHopSize;
+            float* tailL = linTail.data() + p * 2 * linTailSize;
+            float* tailR = tailL + linTailSize;
             for (int n = 0; n < linHopSize; ++n)
             {
-                const auto head = linWorkIn[size_t(n)], rest = linWorkIn[size_t(n + linHopSize)];
-                out[n] = head.real() + tail[n];
-                out[linHopSize + n] = head.imag() + tail[linHopSize + n];
-                tail[n] = rest.real();
-                tail[linHopSize + n] = rest.imag();
+                out[n] = linWorkIn[size_t(n)].real() + tailL[n];
+                out[linHopSize + n] = linWorkIn[size_t(n)].imag() + tailR[n];
+            }
+            for (int n = 0; n < linTailSize; ++n) // lo que queda para los bloques siguientes
+            {
+                const auto rest = linWorkIn[size_t(n + linHopSize)];
+                const int older = n + linHopSize;
+                tailL[n] = rest.real() + (older < linTailSize ? tailL[older] : 0.0f);
+                tailR[n] = rest.imag() + (older < linTailSize ? tailR[older] : 0.0f);
             }
         }
     }

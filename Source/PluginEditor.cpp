@@ -89,13 +89,14 @@ extern "C" __declspec(dllimport) unsigned long __stdcall GetQueueStatus(unsigned
 static bool inputIsWaiting()
 {
    #if JUCE_WINDOWS
-    return (GetQueueStatus(0x0007) >> 16) != 0; // QS_KEY | QS_MOUSEMOVE | QS_MOUSEBUTTON
+    return (GetQueueStatus(0x0005) >> 16) != 0; // QS_KEY | QS_MOUSEBUTTON (mover el mouse no cuenta)
    #else
     return false;
    #endif
 }
 
-static int visibleEditors = 0; // solo se usa en el hilo de la interfaz
+static int visibleEditors = 0; // solo se usan en el hilo de la interfaz
+static const void* activeEditor = nullptr; // ventana donde se esta arrastrando algo
 
 // Trazo con los puntos justos: los tramos rectos no llevan un punto por pixel
 template <typename GetY>
@@ -556,6 +557,7 @@ LoboEQ4AudioProcessorEditor::~LoboEQ4AudioProcessorEditor()
 {
     stopTimer();
     if (countedVisible) --visibleEditors;
+    if (activeEditor == this) activeEditor = nullptr;
     releaseParams();
     audioProcessor.soloBand.store(-1); // un solo olvidado no debe seguir sonando con la ventana cerrada
     setLookAndFeel(nullptr);
@@ -1056,6 +1058,9 @@ void LoboEQ4AudioProcessorEditor::timerCallback()
         countedVisible = visible;
         visibleEditors += visible ? 1 : -1;
     }
+    const bool active = visible && (draggingBand >= 0 || draggingOutGain || isSketching || isMarqueeSelecting || isMouseButtonDown(true));
+    if (active) activeEditor = this;
+    else if (activeEditor == this) activeEditor = nullptr;
     if (!visible) return; // ventana cerrada u oculta: sin trabajo
 
     // Entre todas las ventanas abiertas se usa como mucho la mitad del tiempo de la interfaz
@@ -1063,19 +1068,26 @@ void LoboEQ4AudioProcessorEditor::timerCallback()
     const double gap = startMs - lastTickMs;
     lastTickMs = startMs;
     if (gap < 500.0) lateness += 0.1 * (gap - lateness); // el DAW va cargado: se baja el ritmo
-    if (startMs < nextFrameMs) return;
+    if (!active && startMs < nextFrameMs) return;
     if (inputIsWaiting() && ++skippedFrames <= 6) return;
     skippedFrames = 0;
 
     runFrame();
 
     const double cost = (juce::Time::getMillisecondCounterHiRes() - startMs) + paintMs;
+    if (active) // mientras arrastras algo, esta ventana va a toda velocidad
+    {
+        nextFrameMs = startMs;
+        return;
+    }
     const double congestion = juce::jlimit(1.0, 4.0, lateness / 22.0);
-    nextFrameMs = startMs + juce::jlimit(15.0, 250.0, juce::jmax(cost * 2.0 * juce::jmax(1, visibleEditors), congestion > 1.0 ? 16.0 * congestion * 1.5 : 0.0));
+    const double least = activeEditor != nullptr ? 100.0 : 15.0; // las demas ceden mientras tanto
+    nextFrameMs = startMs + juce::jlimit(least, 250.0, juce::jmax(cost * 2.0 * juce::jmax(1, visibleEditors), congestion > 1.0 ? 16.0 * congestion * 1.5 : 0.0));
 }
 
 void LoboEQ4AudioProcessorEditor::runFrame()
 {
+    if (dragPending) moveDraggedBand(dragPos);
     if (hoverBand >= 0 || (showBandPanel && bandPanelPillRect.contains(getMouseXYRelative().toFloat())))
     {
         grabActive = false; // sin Spectrum Grab sobre un nodo o el panel
@@ -1311,7 +1323,7 @@ void LoboEQ4AudioProcessorEditor::drawSpectrum(juce::Graphics& g, juce::Rectangl
                                                fillCol.withAlpha(0.0f), area.getX(), area.getBottom(), false));
         g.fillPath(fillPath);
         g.setColour(strokeCol);
-        g.strokePath(strokePath, juce::PathStrokeType(1.0f, juce::PathStrokeType::curved));
+        g.strokePath(strokePath, juce::PathStrokeType(1.0f, juce::PathStrokeType::beveled));
     };
 
     if (specSC)   buildAndDraw(scScopeData, juce::Colour(0x36ef4444), juce::Colour(0x88ef4444));
@@ -2246,10 +2258,22 @@ void LoboEQ4AudioProcessorEditor::mouseDrag(const juce::MouseEvent& e)
     }
 
     if (draggingBand < 0) return;
+    // un mouse rapido manda cientos de posiciones por segundo: se aplica la ultima, sin saturar al DAW
+    dragPos = e.position;
+    dragPending = true;
+    if (juce::Time::getMillisecondCounterHiRes() - lastDragMs >= juce::jmax(7.0, paintMs * 1.5))
+        moveDraggedBand(dragPos);
+}
+
+void LoboEQ4AudioProcessorEditor::moveDraggedBand(juce::Point<float> position)
+{
+    dragPending = false;
+    lastDragMs = juce::Time::getMillisecondCounterHiRes();
+    if (draggingBand < 0) return;
     juce::Rectangle<float> area(8.0f, 54.0f, float(getWidth() - 48), float(getHeight() - 88));
     auto prefix = "band" + juce::String(draggingBand) + "_";
-    float newFreq = xToFreq(e.position.x, area);
-    float newGain = yToDb(e.position.y, area);
+    float newFreq = xToFreq(position.x, area);
+    float newGain = yToDb(position.y, area);
     float oldF = audioProcessor.apvts.getRawParameterValue(prefix + "freq")->load();
     float oldG = audioProcessor.apvts.getRawParameterValue(prefix + "gain")->load();
     float df = (oldF > 0.0f) ? (newFreq / oldF) : 1.0f;
@@ -2276,7 +2300,8 @@ void LoboEQ4AudioProcessorEditor::mouseDrag(const juce::MouseEvent& e)
     {
         applyMove(draggingBand, newFreq, newGain);
     }
-    resized();
+    if (panelOrigin() != lastPanelOrigin) resized();
+    repaint(0, 44, getWidth(), getHeight() - 78); // el nodo sigue al mouse sin esperar al siguiente cuadro
 }
 
 void LoboEQ4AudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e)
@@ -2378,6 +2403,7 @@ void LoboEQ4AudioProcessorEditor::mouseExit(const juce::MouseEvent&)
 
 void LoboEQ4AudioProcessorEditor::mouseUp(const juce::MouseEvent&)
 {
+    if (dragPending) moveDraggedBand(dragPos);
     releaseParams();
     draggingOutGain = false;
     draggingBand = -1;

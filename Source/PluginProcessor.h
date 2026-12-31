@@ -41,7 +41,7 @@ public:
     static constexpr int lowFftSize  = 1 << lowFftOrder;
     static constexpr int linFftOrder = 13;
     static constexpr int linFftSize  = 1 << linFftOrder;
-    static constexpr int linHopSize  = linFftSize / 2;
+    static constexpr int linHopSize  = 3072; // latencia de 5120 muestras: 106.67 ms a 48 kHz
     static constexpr int linHalfFir  = 2048;
     static constexpr int linFirLen   = linHalfFir * 2 + 1;
     static constexpr int specFftOrder = 12;
@@ -153,6 +153,8 @@ private:
     bool linPlain = true;
     juce::uint32 linClock = 0;
     std::vector<juce::dsp::Complex<float>> linKernel; // camino x (LL, LR, RL, RR)
+    static constexpr int linTailSize = linFftSize - linHopSize;
+    static_assert(linHopSize + linFirLen - 1 <= linFftSize && linLatency < linWeightSize);
     std::vector<float> linOut, linTail, linRest, linFull, linWeight;
     std::array<float, numBands> linWeightNow {};
     std::array<float, linFirLen> linWindow = []

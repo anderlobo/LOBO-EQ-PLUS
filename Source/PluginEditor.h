@@ -114,6 +114,10 @@ private:
     bool countedVisible = false;
     double nextFrameMs = 0.0, lastTickMs = 0.0, lateness = 16.0, paintMs = 0.0;
     int skippedFrames = 0;
+    bool dragPending = false;
+    juce::Point<float> dragPos;
+    double lastDragMs = 0.0;
+    void moveDraggedBand(juce::Point<float> position);
     std::pair<float, float> lastFoot { -1000.0f, -1.0f };
     juce::Image backdrop;
     std::array<float, 4> backdropKey {};
