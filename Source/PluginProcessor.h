@@ -46,8 +46,11 @@ public:
     static constexpr int linFirLen   = linHalfFir * 2 + 1;
     static constexpr int specFftOrder = 12;
     static constexpr int specFftSize  = 1 << specFftOrder;
-    static constexpr int specHopSize  = specFftSize / 8;
-    static constexpr int numSpecPoints = 89;   // un filtro cada 1/8 de octava desde 10 Hz
+    static constexpr int specHopSize  = specFftSize / 16;
+    static constexpr int specShortOrder = 10;
+    static constexpr int specShortSize  = 1 << specShortOrder;
+    static constexpr int specPerOct = 12;       // un resonador cada 1/12 de octava desde 10 Hz
+    static constexpr int numSpecPoints = 11 * specPerOct + 1;
     static constexpr int numSpecSlices = 192;
     static constexpr int specBins = specFftSize / 2 + 1;
 
@@ -224,7 +227,14 @@ private:
     std::array<BandSnap, numBands> prevLinSnap {};
     void updateLinearPhaseKernels(bool force);
 
-    juce::dsp::FFT specFFT { specFftOrder };
+    juce::dsp::FFT specFFT { specFftOrder }, specShortFFT { specShortOrder };
+    std::array<std::array<juce::dsp::Complex<float>, specShortSize>, 4> specShort {};
+    bool specLongTurn = false;
+    struct SpecZone { int bin = 0, count = 0, offset = 0; float frac = 0.0f; };
+    struct SpecZones { std::array<SpecZone, numSpecPoints> at {}; std::vector<float> weight; };
+    SpecZones specZones, specZonesShort;
+    std::array<float, specFftSize / 2 + 2> specPower {};
+    std::array<float, specShortSize / 2 + 2> specPowerShort {};
     std::array<float, specFftSize> specHann {};
     std::array<std::array<float, specFftSize>, 4> specInRing {}; // L, R, sidechain L, sidechain R
     using SpecPoints = std::array<float, numSpecPoints>;
@@ -234,7 +244,7 @@ private:
     std::array<juce::dsp::Complex<float>, specFftSize> specWorkIn {};
     // banco de resonadores fijos sin latencia: 5 colocaciones (estereo, mid, side, left, right)
     static constexpr int specBlock = 32;
-    static constexpr float specQ = 6.0f;
+    static constexpr float specQ = 9.0f;
     struct SpecCell { float cur = 0, mid = 0, step = 0; std::array<float, 2> ic1 {}, ic2 {}; bool on = false; };
     struct SpecCoef { float a1 = 0, a2 = 0, a3 = 0; };
     std::array<std::array<SpecCell, numSpecPoints>, 5> specCells {};
@@ -244,7 +254,7 @@ private:
     std::array<bool, 5> specPlaceOn {};
     int specCount = 0, specBlockPos = 0;
     bool specBusy = false;
-    static float specPointFreq(int i) { return 10.0f * std::pow(2.0f, float(i) / 8.0f); }
+    static float specPointFreq(int i) { return 10.0f * std::pow(2.0f, float(i) / float(specPerOct)); }
     void prepareSpectral();
     void updateSpecCells();
     void runSpectral(float* l, float* r, const float* sl, const float* sr, int num, bool active);
