@@ -115,7 +115,7 @@ public:
     std::array<float, ringSize> duckRing {};
     int ringPos = 0;
     float soloMix = 0.0f, duckSmDb = 0.0f;
-    int lastSoloBand = 0;
+    int lastSoloBand = 0, soloPlace = 0;
     std::array<float, numBands> duckEnv {};
     std::array<int, numBands> duckHold {};
     juce::AudioBuffer<float> soloBuffer;
@@ -126,6 +126,11 @@ public:
     std::array<std::atomic<float>, numBands> currentDynOffsetDb {};
     std::array<std::array<std::atomic<float>, numSpecSlices>, numBands> currentSpecSliceDb {};
     std::atomic<int> soloBand { -1 };
+    std::atomic<int> viewPlace { 0 }; // que muestra el analizador: 0 suma, 1 Mid, 2 Side, 3 Left, 4 Right
+    static float channelView(int place, float l, float r) noexcept
+    {
+        return place == 2 ? (l - r) * 0.5f : place == 3 ? l : place == 4 ? r : (l + r) * 0.5f;
+    }
 
     double getCurrentSampleRate() const { return currentSampleRate; }
 

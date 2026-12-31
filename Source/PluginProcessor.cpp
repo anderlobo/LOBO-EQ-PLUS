@@ -660,8 +660,11 @@ void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBu
             const bool two = usingExternalSC || mainBus.getNumChannels() > 1;
             const float* dL = usingExternalSC ? scBand.getReadPointer(i * 2, scOffset) : mainBus.getReadPointer(0);
             const float* dR = usingExternalSC ? scBand.getReadPointer(i * 2 + 1, scOffset) : (two ? mainBus.getReadPointer(1) : dL);
+            // cada banda se escucha a si misma: una banda Side solo reacciona al Side.
+            // El sidechain externo se oye entero, porque un kick mono no tiene Side.
+            const int place = usingExternalSC || !two ? 0 : static_cast<int>(B.placement->load());
             for (int s = 0; s < numSamples; ++s)
-                detW[s] = (dL[s] + dR[s]) * 0.5f;
+                detW[s] = channelView(place, dL[s], dR[s]);
 
             if (!usingExternalSC)
             {
@@ -823,7 +826,7 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
     {
         float mono = (preL[i] + preR[i]) * 0.5f;
         preRmsSq += mono * mono;
-        preRing.push(mono);
+        preRing.push(channelView(viewPlace.load(std::memory_order_relaxed), preL[i], preR[i]));
     }
 
     const int ringStart = ringPos;
@@ -995,6 +998,18 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
             juce::dsp::AudioBlock<float> soloBlock(soloBuffer.getArrayOfWritePointers(), 2, size_t(n));
             juce::dsp::ProcessContextReplacing<float> soloCtx(soloBlock);
             processSolo(soloCtx);
+            soloPlace = isStereo ? int(bp[size_t(juce::jlimit(0, numBands - 1, lastSoloBand))].placement->load()) : 0;
+            if (soloPlace > 0) // solo se oye el canal que la banda toca
+            {
+                auto* l = soloBuffer.getWritePointer(0);
+                auto* r = soloBuffer.getWritePointer(1);
+                for (int i = 0; i < n; ++i)
+                {
+                    const float x = channelView(soloPlace, l[i], r[i]);
+                    l[i] = soloPlace == 4 ? 0.0f : x;
+                    r[i] = soloPlace == 3 ? 0.0f : x;
+                }
+            }
             float mix = soloMix;
             for (int i = 0; i < n; ++i)
             {
@@ -1057,10 +1072,11 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
 
     const auto* chL = mainBus.getReadPointer(0);
     const auto* chR = isStereo ? mainBus.getReadPointer(1) : chL;
+    // en Solo, el Side ya sale por los dos lados para poder oirlo
+    const int view = viewPlace.load(std::memory_order_relaxed), postView = view == 2 && soloMix > 0.5f && soloPlace == 2 ? 0 : view;
     for (int i = 0; i < totalSamples; ++i)
     {
-        float mono = (chL[i] + chR[i]) * 0.5f;
-        postRing.push((chL[i] + chR[i]) * 0.5f);
+        postRing.push(channelView(postView, chL[i], chR[i]));
     }
 }
 

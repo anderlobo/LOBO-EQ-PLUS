@@ -725,6 +725,7 @@ LoboEQ4AudioProcessorEditor::~LoboEQ4AudioProcessorEditor()
     stopTimer();
     if (countedVisible) --visibleEditors;
     if (activeEditor == this) activeEditor = nullptr;
+    audioProcessor.viewPlace.store(0);
     releaseParams();
     audioProcessor.soloBand.store(-1); // un solo olvidado no debe seguir sonando con la ventana cerrada
     setLookAndFeel(nullptr);
@@ -1304,10 +1305,27 @@ void LoboEQ4AudioProcessorEditor::runFrame()
         displayMeterDb = juce::Decibels::gainToDecibels(juce::jmax(meterL, meterR), -99.0f);
     }
 
+    {
+        // con una banda Mid, Side, Left o Right abierta (o en Solo), el analizador muestra ese canal
+        const int solo = audioProcessor.soloBand.load(), b = solo >= 0 ? solo : (showBandPanel ? selectedBand : -1);
+        const auto id = "band" + juce::String(b) + "_";
+        const int place = b >= 0 && audioProcessor.apvts.getRawParameterValue(id + "created")->load() > 0.5f
+                          && audioProcessor.getMainBusNumInputChannels() > 1
+                              ? int(audioProcessor.apvts.getRawParameterValue(id + "placement")->load()) : 0;
+        if (audioProcessor.viewPlace.exchange(place) != place)
+        {
+            // canal nuevo: se borra el dibujo del anterior y se espera a tener solo audio del nuevo
+            for (auto* t : { &preScopeData, &scopeData }) t->fill(traceFloor(analyzerFloor()));
+            viewReadyMs = nowMs + 200.0;
+        }
+    }
     const float floorDb = analyzerFloor();
     spectrumPair(audioProcessor.preRing, lastPre, audioProcessor.postRing, lastPost);
-    updateTrace(anMagA, preScopeData, dt, floorDb);
-    updateTrace(anMagB, scopeData,    dt, floorDb);
+    if (nowMs >= viewReadyMs)
+    {
+        updateTrace(anMagA, preScopeData, dt, floorDb);
+        updateTrace(anMagB, scopeData,    dt, floorDb);
+    }
     if (specSC) // solo se calcula cuando se ve
     {
         spectrumPair(audioProcessor.scRing, lastSc, audioProcessor.scRing, lastSc);
@@ -1345,7 +1363,7 @@ void LoboEQ4AudioProcessorEditor::runFrame()
         if (mySlot >= 0)
         {
             hub->slots[size_t(mySlot)].lastSeenMs.store(nowMs);
-            for (int k = 0; k < LoboEQ4AudioProcessor::SharedSpectrumHub::numBins; ++k)
+            for (int k = 0; k < LoboEQ4AudioProcessor::SharedSpectrumHub::numBins && audioProcessor.viewPlace.load() == 0; ++k)
             {
                 float f = 20.0f * std::pow(1000.0f, float(k) / float(LoboEQ4AudioProcessor::SharedSpectrumHub::numBins - 1));
                 const float v = 1.0f + (scopeData[size_t(pointIndex(f))] - 1.0f) * -floorDb / 90.0f; // misma escala en todas las instancias
@@ -1551,7 +1569,9 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
     double sr = audioProcessor.getCurrentSampleRate();
     const int phase = int(audioProcessor.apvts.getRawParameterValue("phase_mode")->load());
     int numPts = int(area.getWidth()) + 2;
-    std::vector<float> totalDb(size_t(numPts), 0.0f);
+    std::array<std::vector<float>, 5> sums; // estereo, mid, side, left, right
+    std::array<bool, 5> used {};
+    sums[0].assign(size_t(numPts), 0.0f);
     float zeroY = dbToY(0.0f, area);
     bool anyActive = false;
 
@@ -1650,7 +1670,12 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         auto col = bypassed ? juce::Colour(0xff6b7280) : placeCol;
 
         if (!bypassed)
-            for (int idx = 0; idx < numPts; ++idx) totalDb[size_t(idx)] += moveDb[size_t(idx)];
+        {
+            auto& sum = sums[size_t(juce::jlimit(0, 4, place))];
+            if (sum.empty()) sum.assign(size_t(numPts), 0.0f);
+            used[size_t(juce::jlimit(0, 4, place))] = true;
+            for (int idx = 0; idx < numPts; ++idx) sum[size_t(idx)] += moveDb[size_t(idx)];
+        }
         const juce::Path curve = lightPath(numPts, area.getX(), [&](int i) { return curveY(restDb[size_t(i)]); });
         juce::Path fillPath(curve);
         juce::Path dynFillPath = still ? curve : lightPath(numPts, area.getX(), [&](int i) { return curveY(moveDb[size_t(i)]); });
@@ -1775,15 +1800,46 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
 
     if (anyActive)
     {
-        const juce::Path masterCurve = lightPath(numPts, area.getX(), [&](int i) { return curveY(totalDb[size_t(i)]); });
         const juce::PathStrokeType::JointStyle j = juce::PathStrokeType::curved;
-        const auto line = globalByp ? juce::Colour(0xff6b7280) : juce::Colour(0xfffdd835); // gris con el plugin apagado
+        auto channelPath = [&](int place)
+        {
+            const auto& own = sums[size_t(place)];
+            return lightPath(numPts, area.getX(), [&](int i)
+            { return curveY(sums[0][size_t(i)] + (place > 0 && !own.empty() ? own[size_t(i)] : 0.0f)); });
+        };
+        // Mid y Side (o Left y Right) son caminos distintos: no se suman, cada uno lleva su curva
+        const bool ms = used[1] || used[2], lr = used[3] || used[4];
+        const int main = ms ? 1 : (lr ? 3 : 0);
+        const auto grey = juce::Colour(0xff6b7280);
+        auto thin = [&](int place, juce::Colour c)
+        {
+            g.setColour((globalByp ? grey : c).withAlpha(0.85f));
+            g.strokePath(channelPath(place), juce::PathStrokeType(1.5f, j));
+        };
+        if (ms) thin(2, juce::Colour(0xff38bdf8));
+        if (lr && ms) thin(3, juce::Colour(0xff22c55e));
+        if (lr) thin(4, juce::Colour(0xfff43f5e));
+
+        const juce::Path masterCurve = channelPath(main);
+        const auto line = globalByp ? grey : juce::Colour(0xfffdd835); // gris con el plugin apagado
         g.setColour(line.withAlpha(0.09f));
         g.strokePath(masterCurve, juce::PathStrokeType(9.0f, j));
         g.setColour(line.withAlpha(0.22f));
         g.strokePath(masterCurve, juce::PathStrokeType(4.5f, j));
         g.setColour(line);
         g.strokePath(masterCurve, juce::PathStrokeType(2.0f, j));
+    }
+
+    if (const int view = audioProcessor.viewPlace.load(); view > 0 && !globalByp)
+    {
+        // que canal se esta viendo, y si de verdad tiene sonido
+        const char* names[5] = { "", "Mid", "Side", "Left", "Right" };
+        const float top = *std::max_element(preScopeData.begin(), preScopeData.end());
+        const bool silent = top <= 0.0f && juce::Time::getMillisecondCounterHiRes() > viewReadyMs + 300.0 && juce::jmax(meterL, meterR) > 1.0e-4f && audioProcessor.soloBand.load() < 0;
+        g.setColour(juce::Colour(0xff9ca3af));
+        g.setFont(juce::FontOptions(11.5f, juce::Font::bold));
+        g.drawText(juce::String::fromUTF8("Analizador: ") + names[view] + (silent ? juce::String::fromUTF8("  (sin señal)") : juce::String()),
+                   int(area.getX()) + 10, int(area.getY()) + 6, 240, 16, juce::Justification::left);
     }
 
     drawNodeMiniPill(g, area);

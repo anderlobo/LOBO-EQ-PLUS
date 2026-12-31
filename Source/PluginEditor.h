@@ -121,6 +121,7 @@ private:
     bool countedVisible = false;
     double nextFrameMs = 0.0, lastTickMs = 0.0, lateness = 16.0, paintMs = 0.0;
     int skippedFrames = 0;
+    double viewReadyMs = 0.0;
     bool dragPending = false;
     juce::Point<float> dragPos;
     double lastDragMs = 0.0;
