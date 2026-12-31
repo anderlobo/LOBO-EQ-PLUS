@@ -420,6 +420,7 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
 
 LoboEQ4AudioProcessorEditor::~LoboEQ4AudioProcessorEditor()
 {
+    audioProcessor.soloBand.store(-1); // un solo olvidado no debe seguir sonando con la ventana cerrada
     setLookAndFeel(nullptr);
 }
 
@@ -569,7 +570,7 @@ void LoboEQ4AudioProcessorEditor::updateTrace(const LoboEQ4AudioProcessor::Analy
         const float f = pointFreq(i);
         if (double(f) > sr * 0.5) // por encima de Nyquist no hay audio
         {
-            target[size_t(i)] = traceFloor(floorDb);
+            target[size_t(i)] = i > 0 ? target[size_t(i - 1)] : traceFloor(floorDb);
             continue;
         }
         const double pos = double(f) * n / sr; // centro en bins
@@ -820,9 +821,11 @@ void LoboEQ4AudioProcessorEditor::drawSpectrum(juce::Graphics& g, juce::Rectangl
     auto buildAndDraw = [&](const Trace& data, juce::Colour fillCol, juce::Colour strokeCol)
     {
         juce::Path strokePath;
-        for (int i = 0; i < numPoints; ++i)
+        float lastX = area.getX();
+        const float nyquist = float(audioProcessor.getCurrentSampleRate() * 0.5);
+        for (int i = 0; i < numPoints && pointFreq(i) < nyquist; ++i)
         {
-            const float x = freqToX(pointFreq(i), area);
+            const float x = lastX = freqToX(pointFreq(i), area);
             const float d = data[size_t(i)]; // 0 = suelo del rango, 1 = 0 dBFS
             const float y = juce::jmin(area.getBottom() + 4.0f, juce::jmap(d, 0.0f, 1.0f, float(getHeight() - 38), 70.0f));
             if (i == 0) strokePath.startNewSubPath(x, y);
@@ -831,7 +834,7 @@ void LoboEQ4AudioProcessorEditor::drawSpectrum(juce::Graphics& g, juce::Rectangl
         juce::Graphics::ScopedSaveState clipState(g);
         g.reduceClipRegion(area.getSmallestIntegerContainer());
         juce::Path fillPath(strokePath);
-        fillPath.lineTo(area.getRight(), area.getBottom());
+        fillPath.lineTo(lastX, area.getBottom());
         fillPath.lineTo(area.getX(), area.getBottom());
         fillPath.closeSubPath();
 
@@ -888,6 +891,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
     // las curvas salen de la pantalla en lugar de quedarse pegadas abajo
     auto curveY = [&](float db) { return juce::jmap(db, -1.3f * viewRangeDb, viewRangeDb, area.getBottom() - 28.0f, area.getY() + 24.0f); };
     double sr = audioProcessor.getCurrentSampleRate();
+    const int phase = int(audioProcessor.apvts.getRawParameterValue("phase_mode")->load());
     int numPts = int(area.getWidth()) + 2;
     std::vector<float> totalDb(size_t(numPts), 0.0f);
     float zeroY = dbToY(0.0f, area);
@@ -920,25 +924,32 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         {
             std::array<std::array<float, 6>, LoboEQ4AudioProcessor::maxStagesPerBand> digital {};
             std::array<LoboEQ4AudioProcessor::AnalogStage, LoboEQ4AudioProcessor::maxStagesPerBand> analog {};
+            float freq = 1000.0f;
         };
-        auto build = [&](float gDb)
+        auto build = [&](float gDb, float f0)
         {
             CurveStages st {};
+            st.freq = f0;
             for (int s = 0; s < numStages; ++s)
             {
-                st.digital[size_t(s)] = LoboEQ4AudioProcessor::makeStage(type, slopeIdx, s, sr, freq, q, gDb);
+                st.digital[size_t(s)] = LoboEQ4AudioProcessor::makeStage(type, slopeIdx, s, sr, f0, q, gDb);
                 st.analog[size_t(s)] = LoboEQ4AudioProcessor::analogStage(type, slopeIdx, s, q, gDb);
             }
             return st;
         };
         auto magnitude = [&](const CurveStages& st, float f)
         {
-            if (double(f) > sr * 0.5) // la curva sigue mas alla de Nyquist
+            // La respuesta digital se refleja a partir de Nyquist: antes de llegar se pasa, sin quiebre, a la analogica.
+            // Natural (2x) y Linear ya siguen la analogica.
+            const double blend = phase != 0 ? 1.0 : juce::jlimit(0.0, 1.0, (double(f) / sr - 0.25) / 0.22);
+            double analogDb = 0.0;
+            if (blend > 0.0)
             {
                 double power = 1.0;
                 for (int n = 0; n < numStages; ++n)
-                    power *= LoboEQ4AudioProcessor::analogPower(st.analog[size_t(n)], double(f) / double(freq));
-                return float(10.0 * std::log10(juce::jmax(1.0e-20, power)));
+                    power *= LoboEQ4AudioProcessor::analogPower(st.analog[size_t(n)], double(f) / double(st.freq));
+                analogDb = 10.0 * std::log10(juce::jmax(1.0e-20, power));
+                if (blend >= 1.0) return float(analogDb);
             }
             const double w = juce::MathConstants<double>::twoPi * f / sr;
             const double c1 = std::cos(w), s1 = std::sin(w), c2 = 2.0 * c1 * c1 - 1.0, s2 = 2.0 * s1 * c1;
@@ -951,9 +962,12 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
                 num *= nr * nr + ni * ni;
                 den *= dr * dr + di * di;
             }
-            return float(10.0 * std::log10(juce::jmax(1.0e-20, num / den)));
+            const double digitalDb = 10.0 * std::log10(juce::jmax(1.0e-20, num / den));
+            const double t = blend * blend * (3.0 - 2.0 * blend);
+            return float(digitalDb + (analogDb - digitalDb) * t);
         };
-        const auto staticStages = build(gain), dynStages = build(totalBandGain);
+        const auto staticStages = build(gain, freq);
+        const auto dynStages = build(totalBandGain, isDuck ? freq : LoboEQ4AudioProcessor::dynamicFreq(type, freq, dynOffset));
         auto response = [&](float f, float) { return magnitude(staticStages, f); };
 
         juce::Colour placeCol = (place == 1) ? juce::Colour(0xffeab308) : (place == 2) ? juce::Colour(0xff38bdf8)
@@ -995,12 +1009,16 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         if (soloIdx == b)
         {
             juce::Path soloShadow;
-            auto soloCoeff = juce::dsp::IIR::Coefficients<float>::makeBandPass(sr, juce::jmin(freq, float(sr) * 0.45f), juce::jmax(0.5f, q));
+            const auto shape = LoboEQ4AudioProcessor::soloShape(type, q); // la misma zona que se oye
             for (int idx = 0; idx < numPts; ++idx)
             {
                 float px = float(idx);
                 float f = xToFreq(area.getX() + px, area);
-                float dbSolo = juce::Decibels::gainToDecibels(float(soloCoeff->getMagnitudeForFrequency(f, sr)), -200.0f);
+                double power = 1.0;
+                for (int s = 0; s < 2; ++s)
+                    power *= LoboEQ4AudioProcessor::analogPower(LoboEQ4AudioProcessor::analogStage(shape.type, shape.slope, shape.type == 6 ? 0 : s, shape.q, 0.0f),
+                                                                double(f) / double(freq));
+                float dbSolo = float(10.0 * std::log10(juce::jmax(1.0e-20, power)));
                 float ySolo = curveY(dbSolo);
                 if (idx == 0) soloShadow.startNewSubPath(area.getX() + px, ySolo);
                 else          soloShadow.lineTo(area.getX() + px, ySolo);
@@ -1187,11 +1205,13 @@ void LoboEQ4AudioProcessorEditor::drawNodeMiniPill(juce::Graphics& g, juce::Rect
     g.setColour(col.withAlpha(0.7f));
     g.drawRoundedRectangle(pillRect, 6.0f, 1.0f);
 
+    const int kind = int(v("type"));
+    const bool hasGain = kind <= 2 || kind == 7;
     const float f = v("freq"), gain = v("gain");
     g.setColour(juce::Colours::white.withAlpha(0.95f));
     g.setFont(juce::FontOptions(11.5f, juce::Font::bold));
     g.drawText((f >= 1000.0f ? juce::String(f / 1000.0f, 2) + " kHz" : juce::String(f, 1) + " Hz")
-               + "   " + (gain >= 0 ? "+" : "") + juce::String(gain, 1) + " dB   Q " + juce::String(v("q"), 2),
+               + (hasGain ? juce::String("   ") + (gain >= 0 ? "+" : "") + juce::String(gain, 1) + " dB" : juce::String()) + "   Q " + juce::String(v("q"), 2),
                pillRect.withHeight(19.0f).toNearestInt(), juce::Justification::centred);
 
     pillTypeRect  = { px + 4.0f,   py + 20.0f, 60.0f, 17.0f };

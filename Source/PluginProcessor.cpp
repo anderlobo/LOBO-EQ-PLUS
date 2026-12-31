@@ -267,6 +267,9 @@ void LoboEQ4AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock
     detectorBuffer.setSize(1, juce::jmax(64, samplesPerBlock));
     outGainSmoothed.reset(currentSampleRate, 0.02);
     autoGainEnv = 1.0f;
+    autoPre = autoPost = 0.0f;
+    bypassMix = pGlobalBypass->load() > 0.5f ? 1.0f : 0.0f;
+    lastPhaseMode = -1;
     linBufPos = 0;
     for (auto& r : specInRing) r.fill(0.0f);
     for (auto& r : dryRing) r.fill(0.0f);
@@ -325,15 +328,10 @@ void LoboEQ4AudioProcessor::updateLinearPhaseKernels(bool force)
         const int stages = (S.t == 7) ? 2 : slopeIndexToStages(S.s);
         for (int s = 0; s < stages; ++s)
         {
-            const auto k6 = makeStage(S.t, S.s, s, currentSampleRate, S.f, S.q, juce::jlimit(-30.0f, 30.0f, S.g));
+            const auto h = analogStage(S.t, S.s, s, S.q, juce::jlimit(-30.0f, 30.0f, S.g));
+            auto& mag = linMag[size_t(juce::jlimit(0, 4, S.pl))];
             for (int k = 0; k <= half; ++k)
-            {
-                const double w = juce::MathConstants<double>::twoPi * k / linFftSize;
-                const std::complex<double> z1 = std::polar(1.0, -w), z2 = z1 * z1;
-                const auto num = double(k6[0]) + double(k6[1]) * z1 + double(k6[2]) * z2;
-                const auto den = double(k6[3]) + double(k6[4]) * z1 + double(k6[5]) * z2;
-                linMag[size_t(juce::jlimit(0, 4, S.pl))][size_t(k)] *= float(std::abs(num) / std::abs(den));
-            }
+                mag[size_t(k)] *= float(std::sqrt(analogPower(h, double(k) * currentSampleRate / linFftSize / double(S.f))));
         }
     }
 
@@ -363,6 +361,13 @@ void LoboEQ4AudioProcessor::updateLinearPhaseKernels(bool force)
 }
 
 void LoboEQ4AudioProcessor::releaseResources() {}
+
+// En los cortes, la dinamica mueve la frecuencia
+float LoboEQ4AudioProcessor::dynamicFreq(int type, float freq, float dynDb)
+{
+    if (type != 3 && type != 4) return freq;
+    return juce::jlimit(5.0f, 40000.0f, freq * std::pow(2.0f, (type == 3 ? -dynDb : dynDb) / 6.0f));
+}
 
 void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBus, const juce::AudioBuffer<float>* scBus)
 {
@@ -397,9 +402,12 @@ void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBu
 
         {
             const size_t k = size_t(i);
+            const bool fresh = smF[k] <= 0.0f;
+            if (fresh)
+                for (auto& f : filters[k]) f.reset();
             const float a = smF[k] > 0.0f ? 1.0f - std::exp(-float(numSamples) / float(currentSampleRate * 0.015)) : 1.0f;
             smF[k] = a >= 1.0f ? safeFreq : smF[k] * std::pow(safeFreq / smF[k], a);
-            smG[k] += a * (gainDb - smG[k]);
+            if (fresh) smG[k] = 0.0f; else smG[k] += a * (gainDb - smG[k]);
             smQ[k] += a * (q - smQ[k]);
             safeFreq = smF[k]; gainDb = smG[k]; q = smQ[k];
         }
@@ -481,9 +489,7 @@ void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBu
         if (!ducking) currentDynOffsetDb[i].store(dynOffset);
 
         float totalGainDb = juce::jlimit(-30.0f, 30.0f, gainDb + dynOffset);
-        float modFreq = safeFreq;
-        if (type == 3) modFreq = safeFreq * std::pow(2.0f, -dynOffset / 6.0f);
-        if (type == 4) modFreq = safeFreq * std::pow(2.0f,  dynOffset / 6.0f);
+        const float modFreq = dynamicFreq(type, safeFreq, dynOffset);
 
         for (int s = 0; s < numStages; ++s)
             *filters[i][size_t(s)].state = makeStage(type, slopeIdx, s, activeFilterSampleRate, modFreq, q, totalGainDb);
@@ -491,23 +497,53 @@ void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBu
 }
 
 // Solo: se oye justo la zona que la banda toca (en cortes, lo que se esta quitando)
+LoboEQ4AudioProcessor::SoloShape LoboEQ4AudioProcessor::soloShape(int type, float q)
+{
+    if (type == 1 || type == 3) return { 4, 2, 1.0f }; // pasa graves de 24 dB/oct
+    if (type == 2 || type == 4) return { 3, 2, 1.0f }; // pasa agudos de 24 dB/oct
+    return { 6, 1, juce::jmax(0.7f, q) };
+}
+
 void LoboEQ4AudioProcessor::processSolo(juce::dsp::ProcessContextReplacing<float>& ctx)
 {
-    using AC = juce::dsp::IIR::ArrayCoefficients<float>;
     int b = soloBand.load();
     if (b >= 0) lastSoloBand = b; else b = lastSoloBand; // sigue sonando durante el fundido
     if (b < 0 || b >= numBands) return;
     const auto& B = bp[size_t(b)];
-    const int type = int(B.type->load());
-    const float f = juce::jlimit(10.0f, float(activeFilterSampleRate) * 0.45f, B.freq->load());
-    const float q = juce::jmax(0.7f, B.q->load());
+    const auto shape = soloShape(int(B.type->load()), B.q->load());
     for (int s = 0; s < 2; ++s)
     {
-        const float bw = s == 0 ? 0.5412f : 1.3066f;
-        if (type == 1 || type == 3)      *soloFilters[size_t(s)].state = AC::makeLowPass(activeFilterSampleRate, f, bw);
-        else if (type == 2 || type == 4) *soloFilters[size_t(s)].state = AC::makeHighPass(activeFilterSampleRate, f, bw);
-        else                             *soloFilters[size_t(s)].state = AC::makeBandPass(activeFilterSampleRate, f, q);
+        *soloFilters[size_t(s)].state = makeStage(shape.type, shape.slope, shape.type == 6 ? 0 : s, currentSampleRate, B.freq->load(), shape.q, 0.0f);
         soloFilters[size_t(s)].process(ctx);
+    }
+}
+
+void LoboEQ4AudioProcessor::processBands(juce::dsp::AudioBlock<float>& block)
+{
+    const int n = int(block.getNumSamples());
+    for (int i = 0; i < numBands; ++i)
+    {
+        const auto& B = bp[size_t(i)];
+        if (B.created->load() < 0.5f || B.bypassed->load() > 0.5f) continue;
+        const int type = int(B.type->load()), place = int(B.placement->load());
+        const int stages = (type == 7) ? 2 : slopeIndexToStages(int(B.slope->load()));
+        auto run = [&](juce::dsp::AudioBlock<float> target)
+        {
+            juce::dsp::ProcessContextReplacing<float> ctx(target);
+            for (int s = 0; s < stages; ++s) filters[size_t(i)][size_t(s)].process(ctx);
+        };
+        if (place == 0 || block.getNumChannels() < 2)
+            run(block);
+        else if (place > 2)
+            run(block.getSingleChannelBlock(size_t(place - 3)));
+        else
+        {
+            auto* l = block.getChannelPointer(0);
+            auto* r = block.getChannelPointer(1);
+            for (int k = 0; k < n; ++k) { const float m = (l[k] + r[k]) * 0.5f, d = (l[k] - r[k]) * 0.5f; l[k] = m; r[k] = d; }
+            run(block.getSingleChannelBlock(size_t(place - 1)));
+            for (int k = 0; k < n; ++k) { const float m = l[k], d = r[k]; l[k] = m + d; r[k] = m - d; }
+        }
     }
 }
 
@@ -566,9 +602,6 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
             lookPos = (lookPos + 1) % lookSize;
         }
     }
-    if (pGlobalBypass->load() > 0.5f)
-        return;
-
     juce::AudioBuffer<float> scBus;
     const juce::AudioBuffer<float>* scPtr = nullptr;
     if (getBusCount(true) > 1 && getBus(true, 1)->isEnabled() && getTotalNumInputChannels() > 2)
@@ -595,6 +628,15 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
 
     int phaseMode = static_cast<int>(pPhaseMode->load());
     int baseLat = (phaseMode == 2 ? (linHopSize + linHalfFir) : (phaseMode == 1 ? int(oversampler.getLatencyInSamples()) : 0));
+    if (phaseMode != lastPhaseMode) // sin restos de audio del modo anterior
+    {
+        lastPhaseMode = phaseMode;
+        for (auto& band : filters) for (auto& f : band) f.reset();
+        oversampler.reset();
+        for (auto* set : { &linInBuf, &linOutBuf, &linOverlap }) for (auto& b : *set) b.fill(0.0f);
+        linBufPos = 0;
+        linKernelDirty = true;
+    }
     setLatencySamples(baseLat + lookLen); // Spectral no anade latencia: activarlo no corta el audio
 
     if (phaseMode == 2)
@@ -640,120 +682,29 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
             }
         }
     }
-    else if (phaseMode == 1)
-    {
-        activeFilterSampleRate = currentSampleRate * 2.0;
-        updateFilters(mainBus, scPtr);
-        juce::dsp::AudioBlock<float> fullBlock(mainBus);
-        auto osBlock = oversampler.processSamplesUp(fullBlock);
-        juce::dsp::ProcessContextReplacing<float> osCtx(osBlock);
-        
-        {
-            int osN = int(osBlock.getNumSamples());
-            for (int i = 0; i < numBands; ++i)
-            {
-                const auto& B = bp[size_t(i)];
-                if (B.created->load() > 0.5f && B.bypassed->load() < 0.5f)
-                {
-                    int type = static_cast<int>(B.type->load());
-                    int slopeIdx = static_cast<int>(B.slope->load());
-                    int numStages = (type == 7) ? 2 : slopeIndexToStages(slopeIdx);
-                    int place = static_cast<int>(B.placement->load());
-                    if (place == 0 || osBlock.getNumChannels() < 2)
-                    {
-                        for (int s = 0; s < numStages; ++s)
-                            filters[i][size_t(s)].process(osCtx);
-                    }
-                    else if (place == 1 || place == 2)
-                    {
-                        auto* l = osBlock.getChannelPointer(0);
-                        auto* r = osBlock.getChannelPointer(1);
-                        for (int k = 0; k < osN; ++k) { float m = (l[k] + r[k]) * 0.5f, s = (l[k] - r[k]) * 0.5f; l[k] = m; r[k] = s; }
-                        auto chBlock = osBlock.getSingleChannelBlock(size_t(place == 1 ? 0 : 1));
-                        juce::dsp::ProcessContextReplacing<float> chCtx(chBlock);
-                        for (int s = 0; s < numStages; ++s) filters[i][size_t(s)].process(chCtx);
-                        for (int k = 0; k < osN; ++k) { float m = l[k], s = r[k]; l[k] = m + s; r[k] = m - s; }
-                    }
-                    else
-                    {
-                        auto chBlock = osBlock.getSingleChannelBlock(size_t(place == 3 ? 0 : 1));
-                        juce::dsp::ProcessContextReplacing<float> chCtx(chBlock);
-                        for (int s = 0; s < numStages; ++s) filters[i][size_t(s)].process(chCtx);
-                    }
-                }
-            }
-        }
-        oversampler.processSamplesDown(fullBlock);
-    }
     else
     {
-        activeFilterSampleRate = currentSampleRate;
-        constexpr int subSize = 16;
+        const bool natural = phaseMode == 1;
+        activeFilterSampleRate = currentSampleRate * (natural ? 2.0 : 1.0);
+        constexpr int subSize = 16; // ajustes suaves en los dos modos
         for (int offset = 0; offset < totalSamples; offset += subSize)
         {
-            int chunk = juce::jmin(subSize, totalSamples - offset);
+            const int chunk = juce::jmin(subSize, totalSamples - offset);
             juce::AudioBuffer<float> mainSub(mainBus.getArrayOfWritePointers(), mainBus.getNumChannels(), offset, chunk);
             juce::AudioBuffer<float> scSub;
-            const juce::AudioBuffer<float>* scSubPtr = nullptr;
             if (scPtr != nullptr)
-            {
                 scSub.setDataToReferTo(scBus.getArrayOfWritePointers(), scBus.getNumChannels(), offset, chunk);
-                scSubPtr = &scSub;
-            }
-
-            updateFilters(mainSub, scSubPtr);
+            updateFilters(mainSub, scPtr != nullptr ? &scSub : nullptr);
 
             juce::dsp::AudioBlock<float> block(mainSub);
-            juce::dsp::ProcessContextReplacing<float> context(block);
-
-            
+            if (natural)
             {
-                for (int i = 0; i < numBands; ++i)
-                {
-                    const auto& B = bp[size_t(i)];
-                    if (B.created->load() > 0.5f && B.bypassed->load() < 0.5f)
-                    {
-                        int type = static_cast<int>(B.type->load());
-                        int slopeIdx = static_cast<int>(B.slope->load());
-                        int numStages = (type == 7) ? 2 : slopeIndexToStages(slopeIdx);
-                        int place = static_cast<int>(B.placement->load());
-                        if (place == 0 || mainSub.getNumChannels() < 2)
-                        {
-                            for (int s = 0; s < numStages; ++s)
-                                filters[i][size_t(s)].process(context);
-                        }
-                        else if (place == 1 || place == 2)
-                        {
-                            auto* l = mainSub.getWritePointer(0);
-                            auto* r = mainSub.getWritePointer(1);
-                            for (int k = 0; k < chunk; ++k)
-                            {
-                                float m = (l[k] + r[k]) * 0.5f;
-                                float s = (l[k] - r[k]) * 0.5f;
-                                l[k] = m; r[k] = s;
-                            }
-                            int ch = (place == 1) ? 0 : 1;
-                            auto chBlock = block.getSingleChannelBlock(size_t(ch));
-                            juce::dsp::ProcessContextReplacing<float> chCtx(chBlock);
-                            for (int s = 0; s < numStages; ++s)
-                                filters[i][size_t(s)].process(chCtx);
-                            for (int k = 0; k < chunk; ++k)
-                            {
-                                float m = l[k], s = r[k];
-                                l[k] = m + s; r[k] = m - s;
-                            }
-                        }
-                        else
-                        {
-                            int ch = (place == 3) ? 0 : 1;
-                            auto chBlock = block.getSingleChannelBlock(size_t(ch));
-                            juce::dsp::ProcessContextReplacing<float> chCtx(chBlock);
-                            for (int s = 0; s < numStages; ++s)
-                                filters[i][size_t(s)].process(chCtx);
-                        }
-                    }
-                }
+                auto up = oversampler.processSamplesUp(block);
+                processBands(up);
+                oversampler.processSamplesDown(block);
             }
+            else
+                processBands(block);
         }
     }
 
@@ -846,29 +797,48 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         }
     }
 
-    bool autoGainOn = pAutoGain->load() > 0.5f;
-    if (autoGainOn && preRmsSq > 1e-8f)
+    // Auto Gain: compara promedios de 0.4 s; se congela en Solo y no pelea con Duck
+    const bool autoGainOn = pAutoGain->load() > 0.5f;
     {
-        float postRmsSq = 0.0f;
-        const auto* postL = mainBus.getReadPointer(0);
-        const auto* postR = isStereo ? mainBus.getReadPointer(1) : postL;
-        for (int i = 0; i < totalSamples; ++i)
+        const float keep = std::exp(-float(totalSamples) / float(currentSampleRate * 0.4));
+        if (soloMix == 0.0f && std::abs(duckSmDb) < 0.05f)
         {
-            float m = (postL[i] + postR[i]) * 0.5f;
-            postRmsSq += m * m;
+            float postSq = 0.0f;
+            const auto* postL = mainBus.getReadPointer(0);
+            const auto* postR = isStereo ? mainBus.getReadPointer(1) : postL;
+            for (int i = 0; i < totalSamples; ++i)
+            {
+                const float m = (postL[i] + postR[i]) * 0.5f;
+                postSq += m * m;
+            }
+            autoPre  = autoPre  * keep + (1.0f - keep) * preRmsSq / float(totalSamples);
+            autoPost = autoPost * keep + (1.0f - keep) * postSq / float(totalSamples);
         }
-        float ratio = (postRmsSq > 1e-8f) ? juce::jlimit(0.25f, 4.0f, std::sqrt(preRmsSq / postRmsSq)) : 1.0f;
-        autoGainEnv = autoGainEnv * 0.92f + ratio * 0.08f;
-    }
-    else
-    {
-        autoGainEnv = autoGainEnv * 0.92f + 0.08f;
+        if (autoPre > 1.0e-8f && autoPost > 1.0e-8f)
+            autoGainEnv = juce::jlimit(0.25f, 4.0f, std::sqrt(autoPre / autoPost));
     }
 
     float outDb = pOutGain->load();
     float targetOutGain = ((outDb <= -95.0f) ? 0.0f : juce::Decibels::decibelsToGain(outDb)) * (autoGainOn ? autoGainEnv : 1.0f);
     outGainSmoothed.setTargetValue(targetOutGain);
     outGainSmoothed.applyGain(mainBus, totalSamples);
+
+    // ----- Bypass general: fundido de 10 ms hacia el original, con el mismo retraso
+    {
+        const float target = pGlobalBypass->load() > 0.5f ? 1.0f : 0.0f;
+        const float step = 1.0f / float(currentSampleRate * 0.010);
+        if (target != 0.0f || bypassMix != 0.0f)
+            for (int i = 0; i < totalSamples; ++i)
+            {
+                bypassMix = target > bypassMix ? juce::jmin(target, bypassMix + step) : juce::jmax(target, bypassMix - step);
+                const size_t at = size_t((ringStart + i + ringSize - lookLen - baseLat) & (ringSize - 1));
+                for (int c = 0; c < (isStereo ? 2 : 1); ++c)
+                {
+                    float& out = mainBus.getWritePointer(c)[i];
+                    out += bypassMix * (dryRing[size_t(c)][at] - out);
+                }
+            }
+    }
 
     outPeakL.store(juce::jmax(outPeakL.load(), mainBus.getMagnitude(0, 0, totalSamples)));
     outPeakR.store(juce::jmax(outPeakR.load(), mainBus.getMagnitude(isStereo ? 1 : 0, 0, totalSamples)));

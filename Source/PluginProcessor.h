@@ -53,6 +53,9 @@ public:
     static int slopeIndexToStages(int idx);
     struct AnalogStage { double n2, n1, n0, d2, d1, d0; };
     static AnalogStage analogStage(int type, int slopeIdx, int stage, float q, float gainDb);
+    struct SoloShape { int type, slope; float q; }; // dos etapas en cascada
+    static SoloShape soloShape(int type, float q);
+    static float dynamicFreq(int type, float freq, float dynDb);
     static double analogPower(const AnalogStage&, double x); // x = f / frecuencia de la banda
     static std::array<float, 6> makeStage(int type, int slopeIdx, int stage, double sr, float freq, float q, float gainDb);
 
@@ -98,6 +101,7 @@ public:
     std::array<int, numBands> holdLeft {};
     std::array<juce::dsp::ProcessorDuplicator<juce::dsp::IIR::Filter<float>,
         juce::dsp::IIR::Coefficients<float>>, 2> soloFilters;
+    void processBands(juce::dsp::AudioBlock<float>&);
     void processSolo(juce::dsp::ProcessContextReplacing<float>& ctx);
     static constexpr int ringSize = 1 << 15; // > latencia maxima
     std::array<std::array<float, ringSize>, 2> dryRing {};
@@ -135,7 +139,8 @@ private:
     std::array<float, numBands> envState {};
     juce::AudioBuffer<float> detectorBuffer;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> outGainSmoothed { 1.0f };
-    float autoGainEnv = 1.0f;
+    float autoGainEnv = 1.0f, autoPre = 0.0f, autoPost = 0.0f, bypassMix = 0.0f;
+    int lastPhaseMode = -1;
 
 
     juce::dsp::FFT linFFT { linFftOrder };
