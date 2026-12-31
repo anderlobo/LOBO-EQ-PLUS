@@ -39,10 +39,10 @@ public:
     static constexpr int fftSize  = 1 << fftOrder;
     static constexpr int lowFftOrder = 14;
     static constexpr int lowFftSize  = 1 << lowFftOrder;
-    static constexpr int linFftOrder = 13;
+    static constexpr int linFftOrder = 14;
     static constexpr int linFftSize  = 1 << linFftOrder;
-    static constexpr int linHopSize  = 3072; // latencia de 5120 muestras: 106.67 ms a 48 kHz
-    static constexpr int linHalfFir  = 2048;
+    static constexpr int linHopSize  = 1024; // latencia de 5120 muestras (106.67 ms a 48 kHz) con un FIR de 8193
+    static constexpr int linHalfFir  = 4096;
     static constexpr int linFirLen   = linHalfFir * 2 + 1;
     static constexpr int specFftOrder = 12;
     static constexpr int specFftSize  = 1 << specFftOrder;
@@ -77,6 +77,7 @@ public:
     };
     juce::SharedResourcePointer<SharedSpectrumHub> sharedSpectrum;
 
+    static bool dynamicType(int type) { return type <= 4 || type == 7; }
     float bandGain(int b) const;  // con Gain Scale aplicado
     float bandRange(int b) const;
 
@@ -158,10 +159,13 @@ private:
     struct LinPath { int n = 0; std::array<int, 4> bands {}; };
     std::array<LinPath, maxLinPaths> linPaths {};
     int linPathCount = 1;
-    bool linPlain = true;
+    std::array<LinPath, maxLinPaths> linOldPaths {};
+    std::array<std::array<float, linFftSize / 2 + 1>, 2> linJob {};
+    int linOldCount = 1, linHopsWaited = 0;
+    bool linPlain = true, linOldPlain = true, linSamePaths = true, linFirst = true;
     juce::uint32 linClock = 0;
-    std::vector<juce::dsp::Complex<float>> linKernel; // camino x (LL, LR, RL, RR)
-    static constexpr int linTailSize = linFftSize - linHopSize;
+    std::vector<juce::dsp::Complex<float>> linKernel, linKernelOld; // camino x (LL, LR, RL, RR)
+    static constexpr int linTailSize = linFirLen - 1;
     static_assert(linHopSize + linFirLen - 1 <= linFftSize && linLatency < linWeightSize);
     std::vector<float> linOut, linTail, linRest, linFull, linWeight;
     std::array<float, numBands> linWeightNow {};
@@ -169,13 +173,31 @@ private:
     {
         std::array<float, linFirLen> w {};
         for (int n = 0; n < linFirLen; ++n)
-            w[size_t(n)] = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::twoPi * float(n) / float(linFirLen - 1));
+        {
+            // plana en el centro y suave en los bordes: conserva mucho mejor los graves
+            const float edge = float(juce::jmin(n, linFirLen - 1 - n)) / float(linFirLen / 4);
+            w[size_t(n)] = edge >= 1.0f ? 1.0f : 0.5f - 0.5f * std::cos(juce::MathConstants<float>::pi * edge);
+        }
         return w;
     }();
     std::array<std::array<float, linHopSize>, 2> linInBuf {};
-    std::array<juce::dsp::Complex<float>, linFftSize> linWorkIn {}, linWorkOut {}, linSpec {};
+    std::array<juce::dsp::Complex<float>, linFftSize> linWorkIn {}, linWorkOut {}, linSpec {}, linSpecOld {}, linMix {};
     int latencyFor(int phaseMode) const;
     float linPathWeight(int path, juce::uint32 clock) const noexcept;
+    float pathWeight(const LinPath&, juce::uint32 clock) const noexcept;
+    void allocateLinear();
+    void addLinear(const std::array<juce::dsp::Complex<float>, linFftSize>& in, const juce::dsp::Complex<float>* K, bool plain, float gain);
+
+    // lo que cada banda esta haciendo ahora; los cambios de forma entran con fundido
+    struct ActiveBand
+    {
+        bool on = false;
+        int type = 0, slope = 0, place = 0;
+        bool operator== (const ActiveBand& o) const { return on == o.on && type == o.type && slope == o.slope && place == o.place; }
+    };
+    std::array<ActiveBand, numBands> active {};
+    std::array<float, numBands> bandMix {}, mixFrom {};
+    bool activeReady = false;
     void writeLinWeight(int band, float target, int num);
     void processLinear(float* l, float* r, int num);
 
@@ -230,7 +252,7 @@ private:
     std::atomic<float>* pGainScale = nullptr;
     struct BandSnap { float f=0, g=0, q=0, d=0; int t=0, s=0, pl=0; bool cr=false, by=false; };
     std::array<BandSnap, numBands> prevLinSnap {};
-    void updateLinearPhaseKernels(bool force);
+    bool updateLinearPhaseKernels();
 
     juce::dsp::FFT specFFT { specFftOrder }, specShortFFT { specShortOrder };
     std::array<std::array<juce::dsp::Complex<float>, specShortSize>, 4> specShort {};

@@ -269,6 +269,9 @@ static juce::Path lightPath(int count, float x0, GetY&& getY)
 }
 
 // Cambio de un solo paso, con aviso de inicio y fin para grabar bien la automatizacion
+// 6 dB/oct solo existe en shelves y cortes; en los demas el minimo es 12
+static bool hasSixDb(int type) { return type >= 1 && type <= 4; }
+
 static void touch(juce::RangedAudioParameter* p, float value)
 {
     p->beginChangeGesture();
@@ -792,6 +795,8 @@ juce::String LoboEQ4AudioProcessorEditor::hintAt(juce::Point<int> pos)
         { &specBandBtn,    "Spectral: actúa solo en las resonancias que sobresalen" },
         { &duckBtn,        "Duck: el sidechain baja todo el volumen" },
     };
+    if (dynSlider.isVisible() && !dynSlider.isEnabled() && dynSlider.getBounds().contains(pos))
+        return u("Dyn no actúa en Notch, Band Pass ni All Pass (solo con Duck)");
     for (auto* c = getComponentAt(pos); c != nullptr && c != this; c = c->getParentComponent())
         for (const auto& item : items)
             if (item.first == c) return u(item.second);
@@ -866,6 +871,21 @@ void LoboEQ4AudioProcessorEditor::stepBand(int direction)
             return;
         }
     }
+}
+
+// solo quedan activos los controles que de verdad hacen algo en este tipo de filtro
+void LoboEQ4AudioProcessorEditor::syncTypeControls()
+{
+    auto v = [this](const char* key) { return audioProcessor.apvts.getRawParameterValue("band" + juce::String(selectedBand) + key)->load(); };
+    const int type = int(v("_type"));
+    const bool moves = LoboEQ4AudioProcessor::dynamicType(type) || v("_duck") > 0.5f;
+    for (auto* sl : { &dynSlider, &atkSlider, &relSlider, &thrSlider })
+        if (sl->isEnabled() != moves) sl->setEnabled(moves);
+    autoThrButton.setEnabled(moves);
+    specBandBtn.setEnabled(type <= 2);
+    slopeBox.setEnabled(type != 7);
+    slopeBox.setAlpha(type != 7 ? 1.0f : 0.35f);
+    if (slopeBox.isItemEnabled(1) != hasSixDb(type)) slopeBox.setItemEnabled(1, hasSixDb(type));
 }
 
 void LoboEQ4AudioProcessorEditor::syncDynRow()
@@ -1276,9 +1296,10 @@ void LoboEQ4AudioProcessorEditor::runFrame()
     for (auto* sl : { &freqSlider, &gainSlider, &qSlider })
         for (auto* c : sl->getChildren())
             if (dynamic_cast<juce::Label*>(c) != nullptr) c->setAlpha(valueShown(*sl) ? 1.0f : 0.0f);
+    if (showBandPanel) syncTypeControls();
     if (showBandPanel && showDynSection)
     {
-        densitySlider.setEnabled(specBandBtn.getToggleState());
+        densitySlider.setEnabled(specBandBtn.getToggleState() && specBandBtn.isEnabled());
         syncDynRow();
     }
 
@@ -1595,8 +1616,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         int numStages  = (type == 7) ? 2 : LoboEQ4AudioProcessor::slopeIndexToStages(slopeIdx);
 
         float dynOffset = bypassed || globalByp ? 0.0f : audioProcessor.currentDynOffsetDb[b].load();
-        const bool isDuck = audioProcessor.apvts.getRawParameterValue(prefix + "duck")->load() > 0.5f
-                            && audioProcessor.apvts.getRawParameterValue(prefix + "sc")->load() > 0.5f;
+        const bool isDuck = audioProcessor.apvts.getRawParameterValue(prefix + "duck")->load() > 0.5f;
         float totalBandGain = juce::jlimit(-30.0f, 30.0f, gain + (isDuck ? 0.0f : dynOffset)); // Duck es volumen: no mueve la curva
 
         struct CurveStages
@@ -1847,13 +1867,14 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
     // estado de Duck: cuanto baja, o por que no puede actuar
     {
         if (audioProcessor.scPeak.exchange(0.0f) > 1.0e-3f) scSeenMs = juce::Time::getMillisecondCounter();
-        bool any = false;
+        bool any = false, noSC = false;
         float down = 0.0f;
         for (int b = 0; b < LoboEQ4AudioProcessor::numBands; ++b)
         {
             const auto prefix = "band" + juce::String(b) + "_";
             auto v = [&](const char* k) { return audioProcessor.apvts.getRawParameterValue(prefix + k)->load(); };
-            if (v("created") < 0.5f || v("bypassed") > 0.5f || v("duck") < 0.5f || v("sc") < 0.5f) continue;
+            if (v("created") < 0.5f || v("bypassed") > 0.5f || v("duck") < 0.5f) continue;
+            if (v("sc") < 0.5f) { any = noSC = true; continue; }
             any = true;
             down += audioProcessor.currentDynOffsetDb[size_t(b)].load();
         }
@@ -1866,7 +1887,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
             g.setColour(heard ? juce::Colour(0xff38bdf8) : juce::Colour(0xfff59e0b));
             g.drawRoundedRectangle(tag, 6.0f, 1.0f);
             g.setFont(juce::FontOptions(12.0f, juce::Font::bold));
-            g.drawText(heard ? "DUCK  " + juce::String(std::abs(down) < 0.05f ? 0.0f : down, 1) + " dB" : juce::String("DUCK: no llega audio al sidechain"),
+            g.drawText(heard ? "DUCK  " + juce::String(std::abs(down) < 0.05f ? 0.0f : down, 1) + " dB" : juce::String(noSC ? "DUCK: activa SC" : "DUCK: no llega audio al sidechain"),
                        tag.toNearestInt(), juce::Justification::centred);
         }
     }
@@ -1924,7 +1945,7 @@ void LoboEQ4AudioProcessorEditor::drawNodeMiniPill(juce::Graphics& g, juce::Rect
     g.fillRoundedRectangle(px + 14.0f, py + ph - 2.0f, pw - 28.0f, 2.0f, 1.0f);
 
     const int kind = int(v("type"));
-    const bool hasGain = kind <= 2 || kind == 7, hasSlope = kind <= 4;
+    const bool hasGain = kind <= 2 || kind == 7, hasSlope = kind != 7;
     const float f = v("freq"), gain = v("gain");
     miniBypRect   = { px + 5.0f,   py + 6.0f,  24.0f, 22.0f };
     pillTypeRect  = { px + 5.0f,   py + 32.0f, 24.0f, 22.0f };
@@ -1961,7 +1982,7 @@ void LoboEQ4AudioProcessorEditor::drawNodeMiniPill(juce::Graphics& g, juce::Rect
     {
         g.setColour(ink);
         g.setFont(juce::FontOptions(11.5f));
-        g.drawText(choice("slope").upToFirstOccurrenceOf("/", false, false), pillSlopeRect.withTrimmedRight(15.0f).toNearestInt(), juce::Justification::centredRight);
+        g.drawText((v("slope") < 0.5f && !hasSixDb(kind) ? juce::String("12 dB/oct") : choice("slope")).upToFirstOccurrenceOf("/", false, false), pillSlopeRect.withTrimmedRight(15.0f).toNearestInt(), juce::Justification::centredRight);
         icons::arrow(g, { pillSlopeRect.getRight() - 7.0f, pillSlopeRect.getCentreY() + 0.5f }, 0, ink);
     }
 }
@@ -2001,8 +2022,10 @@ void LoboEQ4AudioProcessorEditor::showPillMenu(const char* suffix, juce::Rectang
     auto* param = dynamic_cast<juce::AudioParameterChoice*>(audioProcessor.apvts.getParameter(id));
     if (param == nullptr) return;
     juce::PopupMenu menu;
+    const int type = int(audioProcessor.apvts.getRawParameterValue("band" + juce::String(selectedBand) + "_type")->load());
+    const bool noSix = juce::String(suffix) == "slope" && !hasSixDb(type);
     for (int i = 0; i < param->choices.size(); ++i)
-        menu.addItem(i + 1, param->choices[i], true, i == param->getIndex());
+        menu.addItem(i + 1, param->choices[i], !(noSix && i == 0), i == param->getIndex());
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(localAreaToGlobal(at.toNearestInt())),
                        [param](int r)
     {
@@ -2308,7 +2331,7 @@ void LoboEQ4AudioProcessorEditor::resized()
         place(thrSlider, 72, 124, 206, 20);
         place(autoThrButton, 280, 124, 58, 20);
         place(scSlider, 396, 124, 190, 20);
-        densitySlider.setEnabled(specBandBtn.getToggleState());
+        densitySlider.setEnabled(specBandBtn.getToggleState() && specBandBtn.isEnabled());
     }
     else
     {
@@ -2458,11 +2481,11 @@ void LoboEQ4AudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
                     if (auto* p = audioProcessor.apvts.getParameter(prefix + "bypassed"))
                         touch(p, p->getValue() > 0.5f ? 0.0f : 1.0f);
                 }
-                else if (type <= 4) // Ctrl + clic: siguiente pendiente (los demas tipos no la usan)
+                else if (type != 7) // Ctrl + clic: siguiente pendiente (Tilt no la usa)
                 {
                     audioProcessor.undoManager.beginNewTransaction("Change Slope");
                     if (auto* p = dynamic_cast<juce::AudioParameterChoice*>(audioProcessor.apvts.getParameter(prefix + "slope")))
-                        touch(p, p->convertTo0to1(float((p->getIndex() + 1) % p->choices.size())));
+                        touch(p, p->convertTo0to1(float(p->getIndex() + 1 < p->choices.size() ? p->getIndex() + 1 : (hasSixDb(type) ? 0 : 1))));
                 }
                 repaint();
                 return;

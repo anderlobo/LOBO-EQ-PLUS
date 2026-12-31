@@ -67,6 +67,7 @@ private:
 
     int panelHeight() const { return showDynSection ? 150 : 118; }
     void syncDynRow();
+    void syncTypeControls();
     bool valueShown(juce::Slider&) const;
     float outWheel = 0.0f;
     void nudgeOutput(float wheelDelta);
