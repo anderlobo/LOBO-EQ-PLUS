@@ -39,6 +39,10 @@ public:
 private:
     void timerCallback() override;
     void selectBand(int band);
+    static juce::PropertiesFile::Options hintPrefs(); // preferencia comun a todas las instancias
+    juce::String hintAt(juce::Point<int> pos);
+    bool showHints = true;
+    juce::String hintText;
     void setBandPanelVisible(bool visible);
     void loadPreset(int index);
 

@@ -626,6 +626,9 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
                                                   && ! (B.duck->load() > 0.5f && B.sc->load() > 0.5f && scPtr != nullptr)
                                                   && int(B.type->load()) <= 2 && std::abs(B.dyn->load()) > 0.05f);
 
+    if (pGlobalBypass->load() > 0.5f && bypassMix >= 1.0f)
+        anySpectralActive = false; // apagado de verdad: ni analiza ni filtra
+
     int phaseMode = static_cast<int>(pPhaseMode->load());
     int baseLat = (phaseMode == 2 ? (linHopSize + linHalfFir) : (phaseMode == 1 ? int(oversampler.getLatencyInSamples()) : 0));
     if (phaseMode != lastPhaseMode) // sin restos de audio del modo anterior
