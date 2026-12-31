@@ -207,7 +207,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout LoboEQ4AudioProcessor::creat
             p + "freq", "B" + juce::String(i + 1) + " Freq",
             juce::NormalisableRange<float>(10.0f, 30000.0f, 0.1f, 0.25f), 1000.0f,
             juce::AudioParameterFloatAttributes().withStringFromValueFunction(
-                [](float v, int) { return juce::String(v, v < 1000.0f ? 1 : 0); })));
+                [](float v, int) { return (v < 1000.0f ? juce::String(v, 1) : juce::String(juce::roundToInt(v))); })));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "gain", "B" + juce::String(i + 1) + " Gain",
             juce::NormalisableRange<float>(-30.0f, 30.0f, 0.05f), 0.0f));
@@ -243,7 +243,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout LoboEQ4AudioProcessor::creat
     // Los parametros nuevos van al final: asi no se desordenan los de proyectos guardados
     layout.add(std::make_unique<juce::AudioParameterFloat>(
         "gain_scale", "Gain Scale", juce::NormalisableRange<float>(0.0f, 200.0f, 1.0f), 100.0f));
-    auto hz = [](float v, int) { return juce::String(v, v < 1000.0f ? 1 : 0); };
+    auto hz = [](float v, int) { return (v < 1000.0f ? juce::String(v, 1) : juce::String(juce::roundToInt(v))); };
     for (int i = 0; i < numBands; ++i)
     {
         const auto p = "band" + juce::String(i) + "_", n = "B" + juce::String(i + 1);

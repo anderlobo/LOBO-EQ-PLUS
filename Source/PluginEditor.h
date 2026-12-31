@@ -15,6 +15,8 @@ public:
                           juce::Slider& slider) override;
     void drawButtonBackground(juce::Graphics&, juce::Button&, const juce::Colour&, bool over, bool down) override;
     void drawComboBox(juce::Graphics&, int w, int h, bool down, int bx, int by, int bw, int bh, juce::ComboBox&) override;
+    void drawToggleButton(juce::Graphics&, juce::ToggleButton&, bool over, bool down) override;
+    void drawButtonText(juce::Graphics&, juce::TextButton&, bool over, bool down) override;
     void positionComboBoxText(juce::ComboBox&, juce::Label&) override;
     void drawPopupMenuBackground(juce::Graphics&, int w, int h) override;
     juce::Font getTextButtonFont(juce::TextButton&, int) override { return juce::FontOptions(12.0f, juce::Font::bold); }
@@ -65,6 +67,11 @@ private:
 
     int panelHeight() const { return showDynSection ? 150 : 118; }
     void syncDynRow();
+    bool valueShown(juce::Slider&) const;
+    float outWheel = 0.0f;
+    void nudgeOutput(float wheelDelta);
+    void showOutputKnob(bool show);
+    juce::Rectangle<float> outPopup() const { return { float(getWidth() - 100), float(getHeight() - 156), 92.0f, 114.0f }; }
     float unscaled(float shownDb, float fallback) const
     {
         const float k = audioProcessor.apvts.getRawParameterValue("gain_scale")->load() * 0.01f;
@@ -167,7 +174,7 @@ private:
     juce::Slider specTiltSlider;
     juce::ToggleButton specPreBtn { "Pre" }, specPostBtn { "Post" }, specSCBtn { "SC" }, specColBtn { "Col" };
 
-    juce::Slider freqSlider, gainSlider, qSlider, dynSlider, atkSlider, relSlider, densitySlider, thrSlider, scSlider, gainScaleSlider;
+    juce::Slider freqSlider, gainSlider, qSlider, dynSlider, atkSlider, relSlider, densitySlider, thrSlider, scSlider, gainScaleSlider, outKnob;
     juce::ComboBox typeBox, slopeBox, placementBox;
     juce::ToggleButton bypassButton { "BYP" }, scBandButton { "SC" }, autoThrButton { "Auto" };
     juce::TextButton soloBandBtn { "S" }, deleteBandBtn { "X" };
@@ -179,7 +186,7 @@ private:
     void stepBand(int direction);
     float scaleY(float db, float floorDb) const { return juce::jmap(db, floorDb, 0.0f, float(getHeight() - 38), 70.0f); }
 
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> freqAtt, gainAtt, qAtt, dynAtt, atkAtt, relAtt, densityAtt, thrAtt, gainScaleAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> freqAtt, gainAtt, qAtt, dynAtt, atkAtt, relAtt, densityAtt, thrAtt, gainScaleAtt, outAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> typeAtt, slopeAtt, placementAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bypassAtt, scBandAtt, autoThrAtt;
 
