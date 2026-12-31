@@ -3,6 +3,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include <array>
 #include <atomic>
+#include <vector>
 
 class LoboEQ4AudioProcessor : public juce::AudioProcessor
 {
@@ -73,6 +74,9 @@ public:
     };
     juce::SharedResourcePointer<SharedSpectrumHub> sharedSpectrum;
 
+    float bandGain(int b) const;  // con Gain Scale aplicado
+    float bandRange(int b) const;
+
     juce::UndoManager undoManager;
     juce::AudioProcessorValueTreeState apvts;
 
@@ -112,9 +116,6 @@ public:
     std::array<float, numBands> duckEnv {};
     std::array<int, numBands> duckHold {};
     juce::AudioBuffer<float> soloBuffer;
-    static constexpr int lookSize = 4096;
-    std::array<std::array<float, lookSize>, 2> lookBuf {};
-    int lookPos = 0, lookLen = 0;
     AnalyzerRing preRing, postRing, scRing;
 
     std::atomic<float> outPeakL { 0.0f }, outPeakR { 0.0f };
@@ -127,7 +128,7 @@ public:
 
 private:
     juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
-    void updateFilters(const juce::AudioBuffer<float>& mainBus, const juce::AudioBuffer<float>* scBus);
+    void updateFilters(const juce::AudioBuffer<float>& mainBus, int scOffset, bool linear);
 
     double currentSampleRate = 44100.0;
     double activeFilterSampleRate = 44100.0;
@@ -144,9 +145,48 @@ private:
 
 
     juce::dsp::FFT linFFT { linFftOrder };
-    std::array<std::array<juce::dsp::Complex<float>, linFftSize>, 4> linKernelFreq {}; // LL, LR, RL, RR
-    std::array<std::array<float, linHopSize>, 2> linInBuf {}, linOutBuf {}, linOverlap {};
-    std::array<juce::dsp::Complex<float>, linFftSize> linWorkIn {}, linWorkOut {}, linSpecL {}, linSpecR {};
+    static constexpr int linBins = linFftSize / 2 + 1, linLatency = linHopSize + linHalfFir;
+    static constexpr int maxLinPaths = 17, linWeightSize = 8192; // potencia de 2, mayor que linLatency + bloque interno
+    struct LinPath { int n = 0; std::array<int, 4> bands {}; };
+    std::array<LinPath, maxLinPaths> linPaths {};
+    int linPathCount = 1;
+    bool linPlain = true;
+    juce::uint32 linClock = 0;
+    std::vector<juce::dsp::Complex<float>> linKernel; // camino x (LL, LR, RL, RR)
+    std::vector<float> linOut, linTail, linRest, linFull, linWeight;
+    std::array<float, numBands> linWeightNow {};
+    std::array<float, linFirLen> linWindow = []
+    {
+        std::array<float, linFirLen> w {};
+        for (int n = 0; n < linFirLen; ++n)
+            w[size_t(n)] = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::twoPi * float(n) / float(linFirLen - 1));
+        return w;
+    }();
+    std::array<std::array<float, linHopSize>, 2> linInBuf {};
+    std::array<juce::dsp::Complex<float>, linFftSize> linWorkIn {}, linWorkOut {}, linSpec {};
+    int latencyFor(int phaseMode) const;
+    float linPathWeight(int path, juce::uint32 clock) const noexcept;
+    void writeLinWeight(int band, float target, int num);
+    void processLinear(float* l, float* r, int num);
+
+    struct ScFilter
+    {
+        float lo = -1.0f, hi = -1.0f;
+        std::array<std::array<float, 6>, 4> coef {};
+        std::array<std::array<std::array<float, 2>, 2>, 4> state {};
+        static bool lowOn(float f) { return f > 10.5f; }
+        static bool highOn(float f) { return f < 29500.0f; }
+        static float weight(float low, float high, float f)
+        {
+            const float a = lowOn(low) ? std::pow(low / f, 8.0f) : 0.0f, b = highOn(high) ? std::pow(f / high, 8.0f) : 0.0f;
+            return 1.0f / std::sqrt((1.0f + a) * (1.0f + b));
+        }
+        void process(double sr, float low, float high, float* const* data, int channels, int num);
+    };
+    std::array<ScFilter, numBands> scFilters {};
+    juce::AudioBuffer<float> scBand; // sidechain ya filtrado, L y R de cada banda
+    std::array<float, numBands> autoLevel {};
+    std::array<std::array<float, 6>, numBands> filterKey {};
     std::array<std::array<float, linFftSize / 2 + 1>, 5> linMag {}; // estereo, mid, side, left, right
     int linBufPos = 0;
     bool linKernelDirty = true;
@@ -167,12 +207,17 @@ private:
         std::atomic<float>* placement = nullptr;
         std::atomic<float>* spec = nullptr;
         std::atomic<float>* duck = nullptr;
+        std::atomic<float>* thr = nullptr;
+        std::atomic<float>* thrAuto = nullptr;
+        std::atomic<float>* scLo = nullptr;
+        std::atomic<float>* scHi = nullptr;
     };
     std::array<BandParamPtrs, numBands> bp {};
     std::atomic<float>* pGlobalBypass = nullptr;
     std::atomic<float>* pAutoGain = nullptr;
     std::atomic<float>* pOutGain = nullptr;
     std::atomic<float>* pPhaseMode = nullptr;
+    std::atomic<float>* pGainScale = nullptr;
     struct BandSnap { float f=0, g=0, q=0, d=0; int t=0, s=0, pl=0; bool cr=false, by=false; };
     std::array<BandSnap, numBands> prevLinSnap {};
     void updateLinearPhaseKernels(bool force);

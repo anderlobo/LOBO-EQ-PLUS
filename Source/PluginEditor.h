@@ -4,6 +4,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include <array>
 #include <vector>
+#include <map>
 #include "PluginProcessor.h"
 
 class LoboLookAndFeel : public juce::LookAndFeel_V4
@@ -45,6 +46,30 @@ private:
     juce::String hintText;
     void setBandPanelVisible(bool visible);
     void loadPreset(int index);
+    static constexpr int userId = 100, saveId = 100000, folderId = 100001;
+    int currentPreset = 1;
+    juce::Array<juce::File> userPresets;
+    std::unique_ptr<juce::FileChooser> chooser;
+    static juce::File presetFolder();
+    void refreshPresets();
+    void stepPreset(int direction);
+    void savePreset();
+    bool writePreset(const juce::File&);
+    void loadUserPreset(const juce::File&);
+    void extrasToDefault(int band);
+
+    std::vector<juce::RangedAudioParameter*> heldParams; // parametros que se estan arrastrando
+    void holdParam(const juce::String& id);
+    void holdBand(int band);
+    void releaseParams();
+
+    int panelHeight() const { return showDynSection ? 150 : 118; }
+    void syncDynRow();
+    float unscaled(float shownDb, float fallback) const
+    {
+        const float k = audioProcessor.apvts.getRawParameterValue("gain_scale")->load() * 0.01f;
+        return k < 0.05f ? fallback : juce::jlimit(-30.0f, 30.0f, shownDb / k);
+    }
 
     float freqToX(float freq, juce::Rectangle<float> area) const;
     float xToFreq(float x, juce::Rectangle<float> area) const;
@@ -120,9 +145,9 @@ private:
     juce::Slider specTiltSlider;
     juce::ToggleButton specPreBtn { "Pre" }, specPostBtn { "Post" }, specSCBtn { "SC" }, specColBtn { "Col" };
 
-    juce::Slider freqSlider, gainSlider, qSlider, dynSlider, atkSlider, relSlider, densitySlider;
+    juce::Slider freqSlider, gainSlider, qSlider, dynSlider, atkSlider, relSlider, densitySlider, thrSlider, scSlider, gainScaleSlider;
     juce::ComboBox typeBox, slopeBox, placementBox;
-    juce::ToggleButton bypassButton { "BYP" }, scBandButton { "SC" };
+    juce::ToggleButton bypassButton { "BYP" }, scBandButton { "SC" }, autoThrButton { "Auto" };
     juce::TextButton soloBandBtn { "S" }, deleteBandBtn { "X" };
     juce::TextButton dynToggleBtn { "Dyn" };
     juce::TextButton splitBandBtn { "Split" };
@@ -132,9 +157,9 @@ private:
     void stepBand(int direction);
     float scaleY(float db, float floorDb) const { return juce::jmap(db, floorDb, 0.0f, float(getHeight() - 38), 70.0f); }
 
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> freqAtt, gainAtt, qAtt, dynAtt, atkAtt, relAtt, densityAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> freqAtt, gainAtt, qAtt, dynAtt, atkAtt, relAtt, densityAtt, thrAtt, gainScaleAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> typeAtt, slopeAtt, placementAtt;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bypassAtt, scBandAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bypassAtt, scBandAtt, autoThrAtt;
 
     juce::Rectangle<float> analyzerBtnRect, outGainRect, helpBtnRect, powerBtnRect, rangeBadgeRect;
     juce::Rectangle<float> miniSoloRect, miniBypRect, miniDelRect, bandPanelPillRect;
