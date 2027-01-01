@@ -71,6 +71,12 @@ private:
     void deleteFrom(int band);
     void deleteBands(std::vector<int> bands);
     void refreshSoloButton();
+    void newStep(const juce::String& name); // cada accion es un paso propio de Undo
+    void stepHistory(bool back);
+    void dropMissingBands();
+    int nodeAt(juce::Point<float> at) const;
+    double wheelMs = 0.0;
+    int wheelBand = -1;
     void paintAbout(juce::Graphics&, juce::Rectangle<int> bounds);
     AboutBox about;
     bool deleteWasDown = false, soloGrab = false, soloMoved = false;
@@ -153,6 +159,9 @@ private:
     double viewReadyMs = 0.0;
     bool dragPending = false;
     juce::Point<float> dragPos;
+    struct DragStart { int band; float freq, gain; };
+    std::vector<DragStart> dragStarts; // como estaba cada banda al empezar a arrastrar
+    void beginDrag(int band, juce::Point<float> mouse);
     double lastDragMs = 0.0;
     void moveDraggedBand(juce::Point<float> position);
     std::pair<float, float> lastFoot { -1000.0f, -1.0f };

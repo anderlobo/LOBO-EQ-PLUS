@@ -339,14 +339,14 @@ void LoboEQ4AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock
     {
         for (int s = 0; s < int(filters[i].size()); ++s)
             filters[i][size_t(s)].prepare(spec);
-        detectorFilters[i].prepare({ currentSampleRate, juce::uint32(juce::jmax(64, samplesPerBlock)), 1 });
+        detectors[size_t(i)] = {};
         envState[i] = 0.0f;
         currentDynOffsetDb[i].store(0.0f);
     }
 
     oversampler.initProcessing(size_t(juce::jmax(64, samplesPerBlock)));
     oversampler.reset();
-    detectorBuffer.setSize(1, juce::jmax(64, samplesPerBlock));
+    detectorBuffer.setSize(2, juce::jmax(64, samplesPerBlock));
     outGainSmoothed.reset(currentSampleRate, 0.02);
     autoGainEnv = 1.0f;
     autoPre = autoPost = 0.0f;
@@ -725,6 +725,42 @@ void LoboEQ4AudioProcessor::processLinear(float* l, float* r, int num)
 
 void LoboEQ4AudioProcessor::releaseResources() {}
 
+static void runBiquad(const std::array<float, 6>& k, std::array<float, 2>& z, float* data, int num)
+{
+    for (int i = 0; i < num; ++i)
+    {
+        const float x = data[i], y = k[0] * x + z[0];
+        z[0] = k[1] * x - k[4] * y + z[1];
+        z[1] = k[2] * x - k[5] * y;
+        data[i] = y;
+    }
+}
+
+void LoboEQ4AudioProcessor::Detector::process(double sr, int type, float freq, float q, float* const* data, int channels, int num)
+{
+    const bool low = type == 1 || type == 3, high = type == 2 || type == 4;
+    const std::array<float, 3> now { low ? 1.0f : (high ? 2.0f : 0.0f), freq, low || high ? 0.0f : q };
+    if (now != key)
+    {
+        if (now[0] != key[0]) state = {};
+        key = now;
+        stages = low || high ? 2 : 1;
+        if (low || high) // 24 dB/oct, un tercio de octava mas abierto: la propia esquina tambien cuenta
+            for (int s = 0; s < 2; ++s)
+                coef[size_t(s)] = low ? makeStage(4, 2, s, sr, freq * 1.26f, 1.0f, 0.0f)
+                                      : makeStage(3, 2, s, sr, juce::jmin(freq / 1.26f, float(sr) * 0.4f), 1.0f, 0.0f);
+        else
+        {
+            coef[0] = juce::dsp::IIR::ArrayCoefficients<float>::makeBandPass(sr, juce::jmin(freq, float(sr) * 0.45f), juce::jlimit(0.5f, 16.0f, q * 1.5f));
+            const float a0 = 1.0f / coef[0][3];
+            for (auto& c : coef[0]) c *= a0;
+        }
+    }
+    for (int s = 0; s < stages; ++s)
+        for (int c = 0; c < channels; ++c)
+            runBiquad(coef[size_t(s)], state[size_t(s)][size_t(c)], data[c], num);
+}
+
 // Filtro del sidechain: 24 dB/oct por lado; en los extremos queda fuera por completo
 void LoboEQ4AudioProcessor::ScFilter::process(double sr, float low, float high, float* const* data, int channels, int num)
 {
@@ -742,16 +778,7 @@ void LoboEQ4AudioProcessor::ScFilter::process(double sr, float low, float high, 
         if (s < 2 ? !lowOn(low) : !highOn(high)) { state[size_t(s)] = {}; continue; }
         const auto& k = coef[size_t(s)];
         for (int c = 0; c < channels; ++c)
-        {
-            auto& z = state[size_t(s)][size_t(c)];
-            for (int i = 0; i < num; ++i)
-            {
-                const float x = data[c][i], y = k[0] * x + z[0];
-                z[0] = k[1] * x - k[4] * y + z[1];
-                z[1] = k[2] * x - k[5] * y;
-                data[c][i] = y;
-            }
-        }
+            runBiquad(k, state[size_t(s)][size_t(c)], data[c], num);
     }
 }
 
@@ -842,32 +869,32 @@ void LoboEQ4AudioProcessor::updateFilters(const juce::AudioBuffer<float>& mainBu
         bool isSpectralMode = B.duck->load() > 0.5f || (B.spec->load() > 0.5f && type <= 2);
         if (std::abs(dynRange) > 0.05f && (!isSpectralMode || dynFade[size_t(i)] > 0.001f))
         {
-            auto* detW = detectorBuffer.getWritePointer(0);
             const bool two = usingExternalSC || mainBus.getNumChannels() > 1;
             const float* dL = usingExternalSC ? scBand.getReadPointer(i * 2, scOffset) : mainBus.getReadPointer(0);
             const float* dR = usingExternalSC ? scBand.getReadPointer(i * 2 + 1, scOffset) : (two ? mainBus.getReadPointer(1) : dL);
             // cada banda se escucha a si misma: una banda Side solo reacciona al Side.
             // El sidechain externo se oye entero, porque un kick mono no tiene Side.
+            // En Stereo manda el lado que mas suena: sumarlos dejaba fuera lo que esta solo en el Side.
             const int place = usingExternalSC || !two ? 0 : A.place;
-            for (int s = 0; s < numSamples; ++s)
-                detW[s] = channelView(place, dL[s], dR[s]);
+            const int ears = two && place == 0 ? 2 : 1;
+            float* det[2] = { detectorBuffer.getWritePointer(0), detectorBuffer.getWritePointer(1) };
+            if (ears == 2)
+            {
+                std::copy_n(dL, numSamples, det[0]);
+                std::copy_n(dR, numSamples, det[1]);
+            }
+            else
+                for (int s = 0; s < numSamples; ++s)
+                    det[0][s] = channelView(place, dL[s], dR[s]);
 
             if (!usingExternalSC)
-            {
-                float detQ = juce::jlimit(0.5f, 16.0f, q * 1.5f);
-                *detectorFilters[i].coefficients = juce::dsp::IIR::ArrayCoefficients<float>::makeBandPass(
-                    currentSampleRate, juce::jmin(safeFreq, float(currentSampleRate) * 0.45f), detQ);
-                juce::dsp::AudioBlock<float> detBlock(detectorBuffer.getArrayOfWritePointers(), 1, size_t(numSamples));
-                juce::dsp::ProcessContextReplacing<float> detCtx(detBlock);
-                detectorFilters[i].process(detCtx);
-            }
+                detectors[size_t(i)].process(currentSampleRate, type, safeFreq, q, det, ears, numSamples);
 
-            const float* detData = detectorBuffer.getReadPointer(0);
             float env = envState[size_t(i)], peakEnv = 0.0f;
             const int holdTime = usingExternalSC ? int(currentSampleRate * 0.010) : 0;
             for (int s = 0; s < numSamples; ++s)
             {
-                const float rect = std::abs(detData[s]);
+                const float rect = ears == 2 ? juce::jmax(std::abs(det[0][s]), std::abs(det[1][s])) : std::abs(det[0][s]);
                 if (rect > env)
                     env = env * atkC + rect * (1.0f - atkC);
                 if (rect >= env * 0.7f && rect > 1.0e-4f)
@@ -955,7 +982,7 @@ LoboEQ4AudioProcessor::SoloShape LoboEQ4AudioProcessor::soloShape(int type, floa
 
 void LoboEQ4AudioProcessor::processSolo(juce::dsp::ProcessContextReplacing<float>& ctx)
 {
-    int b = soloBand.load();
+    int b = activeSolo();
     if (b >= 0) lastSoloBand = b; else b = lastSoloBand; // sigue sonando durante el fundido
     if (b < 0 || b >= numBands) return;
     const auto& B = bp[size_t(b)];
@@ -1217,7 +1244,7 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
 
     // ----- Solo: fundido de 15 ms entre la salida normal y la zona escuchada
     {
-        const float target = soloBand.load() >= 0 ? 1.0f : 0.0f;
+        const float target = activeSolo() >= 0 ? 1.0f : 0.0f;
         const float step = 1.0f / float(currentSampleRate * 0.015);
         const int latency = extraLat;
         activeFilterSampleRate = currentSampleRate;

@@ -138,6 +138,11 @@ public:
     std::array<std::atomic<float>, numBands> currentDynOffsetDb {};
     std::array<std::array<std::atomic<float>, numSpecSlices>, numBands> currentSpecSliceDb {};
     std::atomic<int> soloBand { -1 };
+    int activeSolo() const noexcept // una banda que ya no existe (Undo, preset...) no puede quedarse en Solo
+    {
+        const int b = soloBand.load();
+        return b >= 0 && b < numBands && bp[size_t(b)].created->load() > 0.5f ? b : -1;
+    }
     std::atomic<int> viewPlace { 0 }; // que muestra el analizador: 0 suma, 1 Mid, 2 Side, 3 Left, 4 Right
     static float channelView(int place, float l, float r) noexcept
     {
@@ -156,7 +161,16 @@ private:
 
     std::array<std::array<juce::dsp::ProcessorDuplicator<juce::dsp::IIR::Filter<float>,
         juce::dsp::IIR::Coefficients<float>>, maxStagesPerBand>, numBands> filters;
-    std::array<juce::dsp::IIR::Filter<float>, numBands> detectorFilters;
+    // Lo que oye la dinamica de cada banda: una campana, su zona; un shelf o un corte, todo el lado que toca
+    struct Detector
+    {
+        std::array<float, 3> key { -1.0f, -1.0f, -1.0f };
+        int stages = 1;
+        std::array<std::array<float, 6>, 2> coef {};
+        std::array<std::array<std::array<float, 2>, 2>, 2> state {}; // etapa, canal
+        void process(double sr, int type, float freq, float q, float* const* data, int channels, int num);
+    };
+    std::array<Detector, numBands> detectors {};
     std::array<float, numBands> envState {};
     juce::AudioBuffer<float> detectorBuffer;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> outGainSmoothed { 1.0f };
