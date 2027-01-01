@@ -57,8 +57,11 @@ public:
     void mouseExit(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent& e) override;
     bool keyPressed(const juce::KeyPress& key) override;
+    void setScaleFactor(float newScale) override; // la del DAW; se multiplica por la que elige el usuario
 
 private:
+    float hostScale = 1.0f;
+    void applyScale() { juce::AudioProcessorEditor::setScaleFactor(hostScale * uiScale); }
     void timerCallback() override;
     void selectBand(int band);
     static juce::PropertiesFile::Options hintPrefs(); // preferencia comun a todas las instancias
@@ -77,6 +80,7 @@ private:
     int nodeAt(juce::Point<float> at) const;
     double wheelMs = 0.0;
     int wheelBand = -1;
+    float wheelQ = 1.0f; // sin redondear, para que los pasos muy pequenos tambien sumen
     void paintAbout(juce::Graphics&, juce::Rectangle<int> bounds);
     AboutBox about;
     bool deleteWasDown = false, soloGrab = false, soloMoved = false;
@@ -84,6 +88,9 @@ private:
     juce::Point<float> soloStart, dragOffset;
     static constexpr int userId = 100, saveId = 100000, folderId = 100001;
     int currentPreset = 1;
+    juce::String shownPreset { "?" };
+    void rememberPreset(const juce::String& name, bool undoable = true); // los del usuario llevan un * delante
+    void syncPresetName();
     juce::Array<juce::File> userPresets;
     std::unique_ptr<juce::FileChooser> chooser;
     static juce::File presetFolder();
@@ -102,10 +109,12 @@ private:
     int panelHeight() const { return showDynSection ? 150 : 118; }
     void syncDynRow();
     void syncTypeControls();
+    bool canSplit() const;
     bool valueShown(juce::Slider&) const;
     float outWheel = 0.0f;
     void nudgeOutput(float wheelDelta);
     void showOutputKnob(bool show);
+    juce::Rectangle<float> analyzerPopup() const { return { analyzerBtnRect.getX() - 40.0f, float(getHeight() - 216), 246.0f, 176.0f }; }
     juce::Rectangle<float> outPopup() const { return { float(getWidth() - 100), float(getHeight() - 156), 92.0f, 114.0f }; }
     float unscaled(float shownDb, float fallback) const
     {
@@ -191,8 +200,6 @@ private:
     int draggingBand = -1;
     bool showBandPanel = false;
     bool showDynSection = false;
-    bool abIsB = false;
-    juce::ValueTree stateA, stateB;
     float viewRangeDb = 12.0f;
 
     bool specPre = true, specPost = true, specSC = false, specCollision = true;

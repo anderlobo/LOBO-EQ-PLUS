@@ -18,6 +18,8 @@ public:
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
+    // el DAW usa el mismo bypass que el boton: asi, apagado, el sonido conserva la latencia anunciada
+    juce::AudioProcessorParameter* getBypassParameter() const override { return bypassParam; }
 
     const juce::String getName() const override { return "LOBO EQ+"; }
     bool acceptsMidi() const override { return false; }
@@ -84,6 +86,12 @@ public:
     void publishSpectrum(const float* l, const float* r, int num);
 
     static bool dynamicType(int type) { return type <= 4 || type == 7; }
+    // A/B: la otra version vive aqui para no perderse al cerrar la ventana, y viaja con el proyecto
+    juce::CriticalSection abLock;
+    juce::ValueTree abOther;
+    bool abIsB = false, abUsed = false;
+
+    static float hzFromText(const juce::String&); // entiende 2k, 1.5 kHz, 1,5k y 1,500
     float bandGain(int b) const;  // con Gain Scale aplicado
     float bandRange(int b) const;
 
@@ -178,7 +186,12 @@ private:
     int lastPhaseMode = -1;
 
 
-    juce::dsp::FFT linFFT { linFftOrder };
+    // El FIR se dibuja con una FFT grande y se aplica en trozos de un bloque: cada camino cuesta
+    // una FFT de 2048 por bloque en vez de una de 16384, con el mismo resultado
+    static constexpr int linPartOrder = 11, linPartFft = 1 << linPartOrder, linPartBins = linPartFft / 2 + 1;
+    static constexpr int linParts = linHalfFir * 2 / linHopSize, linKernelSize = linParts * linPartBins;
+    static_assert(linPartFft == 2 * linHopSize && linParts * linHopSize == linHalfFir * 2);
+    juce::dsp::FFT linFFT { linFftOrder }, linPartFFT { linPartOrder };
     static constexpr int linBins = linFftSize / 2 + 1, linLatency = linHopSize + linHalfFir;
     static constexpr int maxLinPaths = 17, linWeightSize = 8192; // potencia de 2, mayor que linLatency + bloque interno
     struct LinPath { int n = 0; std::array<int, 4> bands {}; };
@@ -190,8 +203,9 @@ private:
     bool linPlain = true, linOldPlain = true, linSamePaths = true, linFirst = true;
     juce::uint32 linClock = 0;
     std::vector<juce::dsp::Complex<float>> linKernel, linKernelOld; // camino x (LL, LR, RL, RR)
-    static constexpr int linTailSize = linFirLen - 1;
-    static_assert(linHopSize + linFirLen - 1 <= linFftSize && linLatency < linWeightSize);
+    static_assert(linLatency < linWeightSize);
+    std::vector<juce::dsp::Complex<float>> linAcc; // por camino, lo que queda por sonar en los proximos bloques
+    int linSlot = 0;
     std::vector<float> linOut, linTail, linRest, linFull, linWeight;
     std::array<float, numBands> linWeightNow {};
     std::array<float, linFirLen> linWindow = []
@@ -206,12 +220,13 @@ private:
         return w;
     }();
     std::array<std::array<float, linHopSize>, 2> linInBuf {};
-    std::array<juce::dsp::Complex<float>, linFftSize> linWorkIn {}, linWorkOut {}, linSpec {}, linSpecOld {}, linMix {};
+    std::array<juce::dsp::Complex<float>, linFftSize> linWorkIn {}, linWorkOut {};
+    std::array<juce::dsp::Complex<float>, linPartFft> linPartIn {}, linPartOut {}, linSpec {}, linSpecOld {};
     int latencyFor(int phaseMode) const;
     float linPathWeight(int path, juce::uint32 clock) const noexcept;
     float pathWeight(const LinPath&, juce::uint32 clock) const noexcept;
     void allocateLinear();
-    void addLinear(const std::array<juce::dsp::Complex<float>, linFftSize>& in, const juce::dsp::Complex<float>* K, bool plain, float gain);
+    void addLinear(int path, const std::array<juce::dsp::Complex<float>, linPartFft>& in, const juce::dsp::Complex<float>* K, bool plain, float gain);
 
     // lo que cada banda esta haciendo ahora; los cambios de forma entran con fundido
     struct ActiveBand
@@ -270,6 +285,18 @@ private:
         std::atomic<float>* scHi = nullptr;
     };
     std::array<BandParamPtrs, numBands> bp {};
+    juce::AudioProcessorParameter* bypassParam = nullptr;
+    bool mono = false;
+    int bandPlace(int b) const noexcept // en una pista mono no hay lados: todo es el mismo canal
+    {
+        const int place = int(bp[size_t(b)].placement->load());
+        return mono && place != 2 ? 0 : place;
+    }
+    bool bandPlays(int b) const noexcept // ... y una banda Side no tiene nada que tocar
+    {
+        const auto& B = bp[size_t(b)];
+        return B.created->load() > 0.5f && B.bypassed->load() < 0.5f && !(mono && int(B.placement->load()) == 2);
+    }
     std::atomic<float>* pGlobalBypass = nullptr;
     std::atomic<float>* pAutoGain = nullptr;
     std::atomic<float>* pOutGain = nullptr;
@@ -277,7 +304,21 @@ private:
     std::atomic<float>* pGainScale = nullptr;
     struct BandSnap { float f=0, g=0, q=0, d=0; int t=0, s=0, pl=0; bool cr=false, by=false; };
     std::array<BandSnap, numBands> prevLinSnap {};
-    bool updateLinearPhaseKernels();
+    // Redibujar los filtros de Linear puede costar 25 ms: se hace por trozos, sin dejar sin tiempo al DAW
+    struct LinBuild
+    {
+        bool busy = false, ready = false, chosen = false, plain = true, midSide = false, leftRight = false;
+        int band = 0, path = 0, lane = 0, count = 1, jobs = 0;
+        std::array<bool, numBands> redo {};
+        std::array<int, 2> dest {};
+        std::array<LinPath, maxLinPaths> paths {};
+    } linBuild;
+    static constexpr int linBuildGap = 128; // muestras entre trozos
+    bool beginLinearBuild(bool& quick);
+    bool linearBuildStep();
+    void chooseLinearPaths();
+    void drawLinearPair();
+    void commitLinearBuild();
 
     juce::dsp::FFT specFFT { specFftOrder }, specShortFFT { specShortOrder };
     std::array<std::array<juce::dsp::Complex<float>, specShortSize>, 4> specShort {};
@@ -311,7 +352,7 @@ private:
     void prepareSpectral();
     void updateSpecCells();
     void runSpectral(float* l, float* r, const float* sl, const float* sr, int num, bool active);
-    void processSpectralFrame(bool stereo, bool haveSC);
+    void processSpectralFrame(bool haveSC);
     int specWritePos = 0, specHopCounter = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LoboEQ4AudioProcessor)
