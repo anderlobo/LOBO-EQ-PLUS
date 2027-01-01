@@ -5,6 +5,7 @@
 #include <array>
 #include <vector>
 #include <map>
+#include <optional>
 #include "PluginProcessor.h"
 
 class LoboLookAndFeel : public juce::LookAndFeel_V4
@@ -29,6 +30,48 @@ public:
     std::function<void()> onSamePick;
     void showPopup() override;
     void pick(int id);
+};
+
+// Mueve despacio y cada pixel es el paso minimo (0.01 dB); mueve rapido y recorre todo el rango. Con Shift, siempre fino.
+struct FineDrag
+{
+    double lastMs = 0.0, speed = 0.0; // pixeles por segundo
+    juce::Point<float> last;
+    void start(juce::Point<float> at);
+    double move(juce::Point<float> at, bool horizontal, bool fine); // pixeles ya multiplicados
+};
+
+// Igual con la rueda: un paso suelto es minimo; girando seguido, crece. Devuelve 1..50
+struct WheelPace
+{
+    double lastMs = 0.0;
+    double next(bool fine);
+};
+
+class FineSlider : public juce::Slider, private juce::Timer
+{
+public:
+    void setFine(double step, bool relative) { fineStep = step; fineRelative = relative; }
+    void finish(); // cierra el gesto abierto (al cambiar de banda o cerrar la ventana)
+    void mouseDown(const juce::MouseEvent&) override;
+    void mouseDrag(const juce::MouseEvent&) override;
+    void mouseUp(const juce::MouseEvent&) override;
+    void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+
+private:
+    enum class Part { value, low, high };
+    void timerCallback() override { finish(); }
+    double read() const;
+    double trackLength() const;
+    void write(double v);
+    double smallest(double v) const { return fineRelative ? juce::jmax(std::abs(v) * fineStep, getInterval() * 0.5) : fineStep; }
+    double fineStep = 0.01, running = 0.0;
+    bool fineRelative = false, dragging = false;
+    Part part = Part::value;
+    FineDrag pace;
+    WheelPace wheel;
+    juce::Time lastWheel;
+    std::optional<ScopedDragNotification> gesture;
 };
 
 // Ventana "Sobre mi": cubre el plugin y se cierra con un clic
@@ -111,8 +154,12 @@ private:
     void syncTypeControls();
     bool canSplit() const;
     bool valueShown(juce::Slider&) const;
-    float outWheel = 0.0f;
-    void nudgeOutput(float wheelDelta);
+    FineDrag outDrag;
+    WheelPace wheelPace;
+    double outRunning = 0.0;
+    juce::Point<float> dragMouse, dragLast;
+    void finishKnobs();
+    void nudgeOutput(float notches, bool fine);
     void showOutputKnob(bool show);
     juce::Rectangle<float> analyzerPopup() const { return { analyzerBtnRect.getX() - 40.0f, float(getHeight() - 216), 246.0f, 176.0f }; }
     juce::Rectangle<float> outPopup() const { return { float(getWidth() - 100), float(getHeight() - 156), 92.0f, 114.0f }; }
@@ -221,7 +268,7 @@ private:
     juce::Slider specTiltSlider;
     juce::ToggleButton specPreBtn { "Pre" }, specPostBtn { "Post" }, specSCBtn { "SC" }, specColBtn { "Col" };
 
-    juce::Slider freqSlider, gainSlider, qSlider, dynSlider, atkSlider, relSlider, densitySlider, thrSlider, scSlider, gainScaleSlider, outKnob;
+    FineSlider freqSlider, gainSlider, qSlider, dynSlider, atkSlider, relSlider, densitySlider, thrSlider, scSlider, gainScaleSlider, outKnob;
     juce::ComboBox typeBox, slopeBox, placementBox;
     juce::ToggleButton bypassButton { "BYP" }, scBandButton { "SC" }, autoThrButton { "Auto" };
     juce::TextButton soloBandBtn { "S" }, deleteBandBtn { "X" };
@@ -242,7 +289,6 @@ private:
 
     bool isMarqueeSelecting = false;
     bool draggingOutGain = false;
-    float outGainDragStartY = 0.0f, outGainDragStartDb = 0.0f;
     bool sketchMode = false, isSketching = false;
     std::vector<juce::Point<float>> sketchPoints;
     std::array<float, LoboEQ4AudioProcessor::SharedSpectrumHub::numBins> collisionBins {};

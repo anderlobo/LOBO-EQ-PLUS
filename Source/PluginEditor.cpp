@@ -250,6 +250,117 @@ static bool inputIsWaiting()
 static int visibleEditors = 0; // solo se usan en el hilo de la interfaz
 static const void* activeEditor = nullptr; // ventana donde se esta arrastrando algo
 
+void FineDrag::start(juce::Point<float> at)
+{
+    last = at;
+    speed = 0.0;
+    lastMs = juce::Time::getMillisecondCounterHiRes();
+}
+
+double FineDrag::move(juce::Point<float> at, bool horizontal, bool fine)
+{
+    const double now = juce::Time::getMillisecondCounterHiRes(), dt = juce::jmax(1.0, now - lastMs);
+    const double px = horizontal ? double(at.x - last.x) : double(last.y - at.y);
+    speed += (1.0 - std::exp(-dt / 40.0)) * (std::abs(px) * 1000.0 / dt - speed);
+    last = at;
+    lastMs = now;
+    return px * (fine ? 0.2 : juce::jlimit(1.0, 25.0, std::pow(speed / 60.0, 1.2)));
+}
+
+double WheelPace::next(bool fine)
+{
+    const double now = juce::Time::getMillisecondCounterHiRes(), dt = juce::jmax(1.0, now - lastMs);
+    lastMs = now;
+    return fine ? 1.0 : juce::jlimit(1.0, 50.0, 62500.0 / (dt * dt)); // mas de un cuarto de segundo entre pasos: el minimo
+}
+
+double FineSlider::read() const { return part == Part::low ? getMinValue() : part == Part::high ? getMaxValue() : getValue(); }
+
+void FineSlider::write(double v)
+{
+    running = juce::jlimit(getMinimum(), getMaximum(), v);
+    if (part == Part::low)       setMinValue(juce::jmin(running, getMaxValue()), juce::sendNotificationSync);
+    else if (part == Part::high) setMaxValue(juce::jmax(running, getMinValue()), juce::sendNotificationSync);
+    else                         setValue(running, juce::sendNotificationSync);
+}
+
+void FineSlider::finish()
+{
+    stopTimer();
+    dragging = false;
+    gesture.reset();
+}
+
+void FineSlider::mouseDown(const juce::MouseEvent& e)
+{
+    finish();
+    if (!isEnabled()) return;
+    for (auto* c : getChildren())
+        if (auto* label = dynamic_cast<juce::Label*>(c)) label->hideEditor(false);
+    if (e.mods.isAltDown()) { mouseDoubleClick(e); return; }
+
+    const auto at = e.getEventRelativeTo(this).position;
+    part = Part::value;
+    if (getSliderStyle() == TwoValueHorizontal)
+    {
+        const float lo = float(getPositionOfValue(getMinValue())), hi = float(getPositionOfValue(getMaxValue()));
+        part = std::abs(at.x - lo) < std::abs(at.x - hi) || (lo == hi && at.x < lo) ? Part::low : Part::high;
+    }
+    gesture.emplace(*this);
+    dragging = true;
+    running = read();
+    pace.start(at);
+    if (getSliderStyle() == LinearHorizontal && std::abs(at.x - float(getPositionOfValue(running))) > 12.0f)
+        write(proportionOfLengthToValue(juce::jlimit(0.0, 1.0, valueToProportionOfLength(running)
+                                                     + double(at.x - float(getPositionOfValue(running))) / trackLength()))); // clic lejos del tirador: salta alli
+}
+
+double FineSlider::trackLength() const
+{
+    return juce::jmax(20.0, std::abs(double(getPositionOfValue(getMaximum()) - getPositionOfValue(getMinimum()))));
+}
+
+void FineSlider::mouseDrag(const juce::MouseEvent& e)
+{
+    if (!dragging) return;
+    const auto at = e.getEventRelativeTo(this).position;
+    const bool fine = e.mods.isShiftDown() || e.mods.isCtrlDown();
+    if (isRotary())
+    {
+        write(running + pace.move(at, false, fine) * smallest(running));
+        return;
+    }
+    // barras: a velocidad normal el tirador sigue al mouse; despacio, va de a pasos minimos
+    const double px = double(at.x - pace.last.x);
+    pace.move(at, true, fine);
+    const double here = valueToProportionOfLength(running);
+    const double target = proportionOfLengthToValue(juce::jlimit(0.0, 1.0, here + px / trackLength())), whole = target - running;
+    const double least = juce::jmin(1.0, smallest(running) * std::abs(px) / juce::jmax(1.0e-9, std::abs(whole)));
+    write(running + whole * (fine ? juce::jmax(least * 0.2, 0.05) : juce::jlimit(least, 1.0, std::pow(pace.speed / 200.0, 1.2))));
+}
+
+void FineSlider::mouseUp(const juce::MouseEvent&) { finish(); }
+
+void FineSlider::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
+{
+    if (!isEnabled() || !isScrollWheelEnabled() || getSliderStyle() == TwoValueHorizontal)
+    {
+        juce::Component::mouseWheelMove(e, w);
+        return;
+    }
+    if (dragging || e.mods.isAnyMouseButtonDown() || e.eventTime == lastWheel) return; // a veces el mismo giro llega dos veces
+    lastWheel = e.eventTime;
+    part = Part::value;
+    if (!gesture) gesture.emplace(*this);
+    if (!isTimerRunning() || std::abs(running - getValue()) > getInterval()) running = getValue();
+    startTimer(500); // un giro seguido es un solo gesto y un solo paso de Undo
+
+    const double notches = double((std::abs(w.deltaX) > std::abs(w.deltaY) ? -w.deltaX : w.deltaY) * (w.isReversed ? -1.0f : 1.0f)) / 0.234;
+    const double least = fineRelative ? juce::jmax(smallest(running), getInterval()) : juce::jmax(fineStep, getInterval());
+    const double most = juce::jmax(least, fineRelative ? std::abs(running) * 0.06 : (getMaximum() - getMinimum()) * 0.008);
+    write(running + notches * juce::jmin(most, least * wheel.next(e.mods.isShiftDown() || e.mods.isCtrlDown())));
+}
+
 // Trazo con los puntos justos: los tramos rectos no llevan un punto por pixel
 template <typename GetY>
 static juce::Path lightPath(int count, float x0, GetY&& getY)
@@ -602,7 +713,7 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
                     juce::String::fromUTF8("LOBO EQ+ - Guía rápida"),
                     juce::String::fromUTF8("Doble clic: crear banda (hasta 24)\nArrastrar nodo: frecuencia / ganancia\n"
                                            "Ctrl + clic en nodo: cambiar la pendiente (slope)\nAlt + clic en nodo: bypass de la banda\n"
-                                           "Rueda del mouse: Q\nClic en valor: editar número exacto\n"
+                                           "Rueda del mouse: Q\nClic en valor: editar número exacto\nPerillas: despacio, pasos de 0.01; Shift: aún más fino\n"
                                            "Clic en 12 dB: cambiar rango (±6 / ±12 / ±30 dB)\nArrastrar en vacío: selección múltiple\n"
                                            "Supr con varias seleccionadas: borrarlas todas\nArrastrar los audífonos: mover la banda escuchándola en Solo"));
         });
@@ -852,8 +963,20 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
     outKnob.setVisible(false);
     outKnob.setScrollWheelEnabled(false); // la rueda la atiende la ventana, con pasos finos
     outAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(audioProcessor.apvts, "output_gain", outKnob);
-    outKnob.textFromValueFunction = [](double v) { return v <= -95.0 ? juce::String("-inf") : (v > 0.0 ? "+" : "") + juce::String(v, 1); };
+    outKnob.textFromValueFunction = [](double v) { return v <= -95.0 ? juce::String("-inf") : (v > 0.0 ? "+" : "") + juce::String(v, 2); };
     outKnob.updateText();
+
+    outKnob.setFine(0.01, false);
+    gainSlider.setFine(0.01, false);
+    dynSlider.setFine(0.01, false);
+    thrSlider.setFine(0.01, false);
+    densitySlider.setFine(0.1, false);
+    gainScaleSlider.setFine(0.1, false);
+    freqSlider.setFine(0.001, true);
+    scSlider.setFine(0.001, true);
+    qSlider.setFine(0.002, true);
+    atkSlider.setFine(0.003, true);
+    relSlider.setFine(0.003, true);
 
     showHints = juce::PropertiesFile(hintPrefs()).getBoolValue("showHints", true);
 
@@ -875,6 +998,7 @@ LoboEQ4AudioProcessorEditor::~LoboEQ4AudioProcessorEditor()
     if (countedVisible) --visibleEditors;
     if (activeEditor == this) activeEditor = nullptr;
     audioProcessor.viewPlace.store(0);
+    finishKnobs();
     releaseParams();
     audioProcessor.soloBand.store(-1); // un solo olvidado no debe seguir sonando con la ventana cerrada
     setLookAndFeel(nullptr);
@@ -964,7 +1088,7 @@ juce::String LoboEQ4AudioProcessorEditor::hintAt(juce::Point<int> pos)
     if (showBandPanel && bandPanelPillRect.contains(p)) return {};
     if (pos.x > getWidth() - 40 && pos.y > 54 && pos.y < getHeight() - 34) return u("Medidor de salida: clic para reiniciar el pico");
     if (nodeAt(p) >= 0)
-            return u("Arrastra: mover · Rueda: Q · Ctrl + clic: slope · Alt + clic: bypass");
+            return u("Arrastra: mover (Shift: más fino) · Rueda: Q · Ctrl + clic: slope · Alt + clic: bypass");
     if (grabActive && std::abs(p.x - freqToX(grabFreq, { 8.0f, 54.0f, float(getWidth() - 48), float(getHeight() - 88) })) < 22.0f)
         return u("Arrastra el pico para crear una banda ahí");
     if (pos.y > 54 && pos.y < getHeight() - 34 && pos.x > 8 && pos.x < getWidth() - 40)
@@ -1209,11 +1333,18 @@ void LoboEQ4AudioProcessorEditor::refreshSoloButton()
                           audioProcessor.soloBand.load() == selectedBand ? juce::Colour(0xff38bdf8) : juce::Colour(0xff232630));
 }
 
+void LoboEQ4AudioProcessorEditor::finishKnobs()
+{
+    for (auto* s : { &freqSlider, &gainSlider, &qSlider, &dynSlider, &atkSlider, &relSlider, &densitySlider, &thrSlider, &scSlider, &gainScaleSlider, &outKnob })
+        s->finish();
+}
+
 void LoboEQ4AudioProcessorEditor::selectBand(int band)
 {
     selectedBand = juce::jlimit(0, LoboEQ4AudioProcessor::numBands - 1, band);
     auto prefix = "band" + juce::String(selectedBand) + "_";
 
+    finishKnobs();
     freqAtt.reset(); gainAtt.reset(); qAtt.reset();
     dynAtt.reset(); atkAtt.reset(); relAtt.reset(); densityAtt.reset();
     typeAtt.reset(); slopeAtt.reset(); placementAtt.reset();
@@ -2335,21 +2466,19 @@ bool LoboEQ4AudioProcessorEditor::valueShown(juce::Slider& s) const
     return false;
 }
 
-// Volumen de salida: la rueda mueve medio dB por paso
-void LoboEQ4AudioProcessorEditor::nudgeOutput(float wheelDelta)
+// Volumen de salida con la rueda: de 0.01 en 0.01, y mas rapido al girar seguido
+void LoboEQ4AudioProcessorEditor::nudgeOutput(float notches, bool fine)
 {
     auto* p = audioProcessor.apvts.getParameter("output_gain");
     if (p == nullptr) return;
-    outWheel += wheelDelta * 2.14f;
-    const float step = std::round(outWheel * 10.0f) / 10.0f; // el parametro va de 0.1 en 0.1
-    if (std::abs(step) < 0.1f) return;
-    outWheel -= step;
+    const double now = double(audioProcessor.apvts.getRawParameterValue("output_gain")->load());
+    if (wheelBand != -2 || std::abs(outRunning - now) > 0.011) outRunning = now;
+    outRunning = juce::jlimit(-96.0, 24.0, outRunning + double(notches) * juce::jmin(0.5, 0.01 * wheelPace.next(fine)));
     const double nowMs = juce::Time::getMillisecondCounterHiRes();
     if (wheelBand != -2 || nowMs - wheelMs > 700.0) newStep("Output"); // un giro seguido de la rueda es un solo paso
     wheelBand = -2;
     wheelMs = nowMs;
-    const float now = audioProcessor.apvts.getRawParameterValue("output_gain")->load();
-    touch(p, p->convertTo0to1(juce::jlimit(-96.0f, 24.0f, now + step)));
+    touch(p, p->convertTo0to1(float(outRunning)));
 }
 
 void LoboEQ4AudioProcessorEditor::showOutputKnob(bool show)
@@ -2523,7 +2652,7 @@ void LoboEQ4AudioProcessorEditor::paint(juce::Graphics& g)
 
     float outDb = audioProcessor.apvts.getRawParameterValue("output_gain")->load();
     g.setColour(juce::Colours::white.withAlpha(0.85f));
-    g.drawText(juce::String(outDb, 1) + " dB", int(outGainRect.getX()), int(outGainRect.getY()),
+    g.drawText(juce::String(outDb, 2) + " dB", int(outGainRect.getX()), int(outGainRect.getY()),
                int(outGainRect.getWidth()), int(outGainRect.getHeight()), juce::Justification::right);
 
     if (showBandPanel)
@@ -2779,8 +2908,8 @@ void LoboEQ4AudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
         draggingOutGain = true;
         newStep("Output");
         holdParam("output_gain");
-        outGainDragStartY = e.position.y;
-        outGainDragStartDb = audioProcessor.apvts.getRawParameterValue("output_gain")->load();
+        outDrag.start(e.position);
+        outRunning = double(audioProcessor.apvts.getRawParameterValue("output_gain")->load());
         return;
     }
 
@@ -2907,9 +3036,9 @@ void LoboEQ4AudioProcessorEditor::mouseDrag(const juce::MouseEvent& e)
 {
     if (draggingOutGain)
     {
-        float newDb = juce::jlimit(-96.0f, 24.0f, outGainDragStartDb + (outGainDragStartY - e.position.y) * 0.25f);
+        outRunning = juce::jlimit(-96.0, 24.0, outRunning + 0.01 * outDrag.move(e.position, false, e.mods.isShiftDown() || e.mods.isCtrlDown()));
         if (auto* p = audioProcessor.apvts.getParameter("output_gain"))
-            p->setValueNotifyingHost(p->convertTo0to1(newDb));
+            p->setValueNotifyingHost(p->convertTo0to1(float(outRunning)));
         repaint();
         return;
     }
@@ -2954,7 +3083,9 @@ void LoboEQ4AudioProcessorEditor::mouseDrag(const juce::MouseEvent& e)
         if (e.position.getDistanceFrom(soloStart) < 3.0f) return; // un clic con pulso no mueve nada
         soloMoved = true;
     }
-    dragPos = e.position + dragOffset;
+    dragMouse += (e.position - dragLast) * (e.mods.isShiftDown() ? 0.1f : 1.0f); // con Shift, diez veces mas fino
+    dragLast = e.position;
+    dragPos = dragMouse + dragOffset;
     dragPending = true;
     if (juce::Time::getMillisecondCounterHiRes() - lastDragMs >= juce::jmax(7.0, paintMs * 1.5))
         moveDraggedBand(dragPos);
@@ -2965,6 +3096,7 @@ void LoboEQ4AudioProcessorEditor::beginDrag(int band, juce::Point<float> mouse)
 {
     draggingBand = band;
     dragPending = false;
+    dragMouse = dragLast = mouse;
     dragStarts.clear();
     auto v = [this](int b, const char* key) { return audioProcessor.apvts.getRawParameterValue("band" + juce::String(b) + key)->load(); };
     const bool group = multiSelectedBands.size() > 1 && std::find(multiSelectedBands.begin(), multiSelectedBands.end(), band) != multiSelectedBands.end();
@@ -3000,7 +3132,7 @@ void LoboEQ4AudioProcessorEditor::moveDraggedBand(juce::Point<float> position)
         const float shown = juce::jlimit(-30.0f, 30.0f, lead->gain * scale);
         const float limit = juce::jmax(viewRangeDb, std::abs(shown)); // una banda fuera del rango visible no se recorta al tocarla
         const float want = juce::jlimit(-limit, limit, mouseDb);
-        if (std::abs(want - shown) > 0.01f) change = unscaled(want, lead->gain) - lead->gain;
+        if (std::abs(want - shown) > 0.002f) change = unscaled(want, lead->gain) - lead->gain;
     }
 
     for (const auto& s : dragStarts)
@@ -3065,7 +3197,7 @@ void LoboEQ4AudioProcessorEditor::mouseWheelMove(const juce::MouseEvent& e, cons
     const auto at = e.getEventRelativeTo(this).position;
     if (outGainRect.contains(at) || (outKnob.isVisible() && outPopup().contains(at)))
     {
-        nudgeOutput(wheel.isReversed ? -wheel.deltaY : wheel.deltaY);
+        nudgeOutput((wheel.isReversed ? -wheel.deltaY : wheel.deltaY) / 0.234f, e.mods.isShiftDown() || e.mods.isCtrlDown());
         return;
     }
     if (showAnalyzerPopup && analyzerPopup().contains(at)) return;
@@ -3082,7 +3214,10 @@ void LoboEQ4AudioProcessorEditor::mouseWheelMove(const juce::MouseEvent& e, cons
     auto prefix = "band" + juce::String(band) + "_";
     if (auto* qParam = audioProcessor.apvts.getParameter(prefix + "q"))
     {
-        wheelQ = juce::jlimit(0.1f, 18.0f, wheelQ * std::pow(2.0f, wheel.deltaY * 1.4f)); // cada paso, un 25 %: igual de fino en todo el recorrido
+        // un paso suelto cambia el minimo; girando seguido, hasta un 20 % por paso
+        const double least = juce::jmax(0.01, double(wheelQ) * 0.01);
+        const double step = juce::jmin(double(wheelQ) * 0.2, least * wheelPace.next(e.mods.isShiftDown()));
+        wheelQ = juce::jlimit(0.1f, 18.0f, wheelQ + float(double(wheel.deltaY) / 0.234 * juce::jmax(least, step)));
         touch(qParam, qParam->convertTo0to1(wheelQ));
     }
 }

@@ -257,10 +257,12 @@ float LoboEQ4AudioProcessor::hzFromText(const juce::String& text)
 juce::AudioProcessorValueTreeState::ParameterLayout LoboEQ4AudioProcessor::createParameterLayout()
 {
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
+    const auto number = juce::AudioParameterFloatAttributes().withValueFromStringFunction(
+        [](const juce::String& t) { return t.replaceCharacter(',', '.').getFloatValue(); }); // tambien 1,12
 
     layout.add(std::make_unique<juce::AudioParameterFloat>(
         "output_gain", "Output Gain",
-        juce::NormalisableRange<float>(-96.0f, 24.0f, 0.1f, 2.5f), 0.0f));
+        juce::NormalisableRange<float>(-96.0f, 24.0f, 0.01f, 2.5f), 0.0f, number));
 
     layout.add(std::make_unique<juce::AudioParameterBool>(
         "global_bypass", "Global Bypass", false));
@@ -287,19 +289,19 @@ juce::AudioProcessorValueTreeState::ParameterLayout LoboEQ4AudioProcessor::creat
                 .withValueFromStringFunction(hzFromText)));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "gain", "B" + juce::String(i + 1) + " Gain",
-            juce::NormalisableRange<float>(-30.0f, 30.0f, 0.05f), 0.0f));
+            juce::NormalisableRange<float>(-30.0f, 30.0f, 0.01f), 0.0f, number));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "q", "B" + juce::String(i + 1) + " Q",
-            juce::NormalisableRange<float>(0.1f, 18.0f, 0.01f, 0.4f), 1.0f));
+            juce::NormalisableRange<float>(0.1f, 18.0f, 0.01f, 0.4f), 1.0f, number));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "dyn", "B" + juce::String(i + 1) + " Dyn",
-            juce::NormalisableRange<float>(-30.0f, 30.0f, 0.05f), 0.0f));
+            juce::NormalisableRange<float>(-30.0f, 30.0f, 0.01f), 0.0f, number));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "atk", "B" + juce::String(i + 1) + " Atk",
-            juce::NormalisableRange<float>(0.0f, 200.0f, 0.05f, 0.4f), 5.0f));
+            juce::NormalisableRange<float>(0.0f, 200.0f, 0.01f, 0.4f), 5.0f, number));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             p + "rel", "B" + juce::String(i + 1) + " Rel",
-            juce::NormalisableRange<float>(5.0f, 1000.0f, 1.0f, 0.4f), 80.0f));
+            juce::NormalisableRange<float>(5.0f, 1000.0f, 0.1f, 0.4f), 80.0f, number));
         layout.add(std::make_unique<juce::AudioParameterBool>(p + "duck", "B" + juce::String(i + 1) + " Duck", false));
         layout.add(std::make_unique<juce::AudioParameterBool>(p + "spec", "B" + juce::String(i + 1) + " Spectral", false));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
@@ -326,7 +328,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout LoboEQ4AudioProcessor::creat
         const auto p = "band" + juce::String(i) + "_", n = "B" + juce::String(i + 1);
         layout.add(std::make_unique<juce::AudioParameterBool>(p + "thrauto", n + " Auto Threshold", true));
         layout.add(std::make_unique<juce::AudioParameterFloat>(p + "thr", n + " Threshold",
-            juce::NormalisableRange<float>(-60.0f, 0.0f, 0.1f), -34.0f));
+            juce::NormalisableRange<float>(-60.0f, 0.0f, 0.01f), -34.0f, number));
         layout.add(std::make_unique<juce::AudioParameterFloat>(p + "sclo", n + " SC Low",
             juce::NormalisableRange<float>(10.0f, 30000.0f, 0.1f, 0.25f), 10.0f, juce::AudioParameterFloatAttributes().withStringFromValueFunction(hz).withValueFromStringFunction(hzFromText)));
         layout.add(std::make_unique<juce::AudioParameterFloat>(p + "schi", n + " SC High",
@@ -365,7 +367,12 @@ void LoboEQ4AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock
     detectorBuffer.setSize(2, juce::jmax(64, samplesPerBlock));
     outGainSmoothed.reset(currentSampleRate, 0.02);
     autoGainEnv = 1.0f;
-    autoPre = autoPost = 0.0f;
+    autoAge = 0.0;
+    autoIn = {};
+    autoOut = {};
+    autoHold = 0;
+    autoIn.prepare(currentSampleRate);
+    autoOut.prepare(currentSampleRate);
     bypassMix = pGlobalBypass->load() > 0.5f ? 1.0f : 0.0f;
     lastPhaseMode = -1;
     activeReady = false;
@@ -471,8 +478,8 @@ bool LoboEQ4AudioProcessor::beginLinearBuild(bool& quick)
         }
         auto& S = prevLinSnap[size_t(b)];
         if (S.cr != now.cr || S.by != now.by || S.t != now.t || S.s != now.s || S.pl != now.pl
-            || std::abs(S.f - now.f) > 0.05f || std::abs(S.g - now.g) > 0.03f || std::abs(S.q - now.q) > 0.005f
-            || std::abs(S.d - now.d) > 0.03f)
+            || std::abs(S.f - now.f) > 0.05f || std::abs(S.g - now.g) > 0.004f || std::abs(S.q - now.q) > 0.005f
+            || std::abs(S.d - now.d) > 0.004f)
         {
             changed = redo[size_t(b)] = true;
             S = now;
@@ -1154,10 +1161,8 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
 
     const auto* preL = mainBus.getReadPointer(0);
     const auto* preR = isStereo ? mainBus.getReadPointer(1) : preL;
-    float preRmsSq = 0.0f;
     for (int i = 0; i < totalSamples; ++i)
     {
-        preRmsSq += 0.5f * (preL[i] * preL[i] + preR[i] * preR[i]); // energia de los dos lados: cuenta tambien el Side
         preRing.push(channelView(viewPlace.load(std::memory_order_relaxed), preL[i], preR[i]));
     }
 
@@ -1224,6 +1229,7 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         for (auto& k : filterKey) k.fill(-1.0f);
         linBufPos = 0;
         linKernelDirty = true;
+        autoHold = baseLat + int(currentSampleRate * 0.05); // hasta que salga sonido del modo nuevo no se compara
     }
     if (getLatencySamples() != baseLat)
         setLatencySamples(baseLat); // solo depende del modo de fase: ni Spectral ni el sidechain la cambian
@@ -1297,6 +1303,7 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         const float smooth = 1.0f - std::exp(-1.0f / float(currentSampleRate * 0.0006));
         const int holdTime = int(currentSampleRate * 0.010);
         std::array<float, numBands> shown {};
+        duckHeard = false;
         for (int i = 0; i < totalSamples; ++i)
         {
             float targetDb = 0.0f;
@@ -1319,6 +1326,7 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
             const size_t at = size_t((ringStart + i) & (ringSize - 1));
             duckRing[at] = duckSmDb;
             const float nowDb = duckRing[size_t((ringStart + i + ringSize - extraLat) & (ringSize - 1))];
+            duckHeard = duckHeard || std::abs(nowDb) > 0.05f;
             if (std::abs(nowDb) > 0.001f)
             {
                 const float g = juce::Decibels::decibelsToGain(juce::jlimit(-60.0f, 30.0f, nowDb), -100.0f);
@@ -1372,25 +1380,9 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         }
     }
 
-    // Auto Gain: compara promedios de 0.4 s; se congela en Solo y no pelea con Duck
+    // Auto Gain: se congela en Solo y no pelea con Duck
     const bool autoGainOn = pAutoGain->load() > 0.5f;
-    {
-        const float keep = std::exp(-float(totalSamples) / float(currentSampleRate * 0.4));
-        if (soloMix == 0.0f && std::abs(duckSmDb) < 0.05f)
-        {
-            float postSq = 0.0f;
-            const auto* postL = mainBus.getReadPointer(0);
-            const auto* postR = isStereo ? mainBus.getReadPointer(1) : postL;
-            for (int i = 0; i < totalSamples; ++i)
-            {
-                postSq += 0.5f * (postL[i] * postL[i] + postR[i] * postR[i]);
-            }
-            autoPre  = autoPre  * keep + (1.0f - keep) * preRmsSq / float(totalSamples);
-            autoPost = autoPost * keep + (1.0f - keep) * postSq / float(totalSamples);
-        }
-        if (autoPre > 1.0e-8f && autoPost > 1.0e-8f)
-            autoGainEnv = juce::jlimit(0.25f, 4.0f, std::sqrt(autoPre / autoPost));
-    }
+    updateAutoGain(mainBus, ringStart, baseLat, soloMix != 0.0f || duckHeard);
 
     float outDb = pOutGain->load();
     float targetOutGain = ((outDb <= -95.0f) ? 0.0f : juce::Decibels::decibelsToGain(outDb)) * (autoGainOn ? autoGainEnv : 1.0f);
@@ -1426,6 +1418,89 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         postRing.push(channelView(postView, chL[i], chR[i]));
     }
     publishSpectrum(chL, chR, totalSamples);
+}
+
+// Filtro K (ITU-R BS.1770): el oido casi no cuenta los subgraves, y el volumen automatico tampoco debe
+void LoboEQ4AudioProcessor::Loudness::prepare(double sr)
+{
+    auto make = [sr](double f, double q, double vh, double vb, bool shelf) -> std::array<float, 6>
+    {
+        const double k = std::tan(juce::MathConstants<double>::pi * f / sr), a0 = 1.0 + k / q + k * k;
+        const double b0 = shelf ? (vh + vb * k / q + k * k) / a0 : 1.0, b1 = shelf ? 2.0 * (k * k - vh) / a0 : -2.0,
+                     b2 = shelf ? (vh - vb * k / q + k * k) / a0 : 1.0;
+        return { float(b0), float(b1), float(b2), 1.0f, float(2.0 * (k * k - 1.0) / a0), float((1.0 - k / q + k * k) / a0) };
+    };
+    const double vh = std::pow(10.0, 3.999843853973347 / 20.0);
+    coef[0] = make(1681.974450955533, 0.7071752369554196, vh, std::pow(vh, 0.4996667741545416), true);
+    coef[1] = make(38.13547087602444, 0.5003270373238773, 1.0, 1.0, false);
+}
+
+void LoboEQ4AudioProcessor::Loudness::add(float l, float r) noexcept
+{
+    peak = juce::jmax(peak, std::abs(l), std::abs(r));
+    sum[0] += double(0.5f * (l * l + r * r));
+    float v[2] = { l, r };
+    for (size_t s = 0; s < 2; ++s)
+        for (size_t c = 0; c < 2; ++c)
+        {
+            const auto& k = coef[s];
+            auto& z = state[s][c];
+            const float x = v[c], y = k[0] * x + z[0];
+            z[0] = k[1] * x - k[4] * y + z[1];
+            z[1] = k[2] * x - k[5] * y;
+            v[c] = y;
+        }
+    sum[1] += double(0.5f * (v[0] * v[0] + v[1] * v[1]));
+}
+
+void LoboEQ4AudioProcessor::updateAutoGain(const juce::AudioBuffer<float>& out, int ringStart, int latency, bool frozen)
+{
+    const int num = out.getNumSamples();
+    const auto* l = out.getReadPointer(0);
+    const auto* r = out.getReadPointer(out.getNumChannels() > 1 ? 1 : 0);
+    autoIn.sum = autoOut.sum = {};
+    autoIn.peak = autoOut.peak = 0.0f;
+    for (int i = 0; i < num; ++i)
+    {
+        // la entrada se toma con el mismo retraso que la salida: antes, en Linear, cada arranque subia 12 dB
+        const size_t at = size_t((ringStart + i + ringSize - latency) & (ringSize - 1));
+        autoIn.add(dryRing[0][at], dryRing[1][at]);
+        autoOut.add(l[i], r[i]);
+    }
+    autoHold = juce::jmax(0, autoHold - num);
+
+    // al tocar el EQ se adapta rapido; despues promedia hasta 3 s para no bombear con la musica
+    double setup = double(pGainScale->load());
+    for (int b = 0; b < numBands; ++b)
+        if (bandPlays(b))
+        {
+            const auto& B = bp[size_t(b)];
+            const double key = double(b + 1);
+            setup += key * (1.0 + double(B.freq->load()) * 0.013 + double(B.gain->load()) * 3.7 + double(B.q->load()) * 7.1 + double(B.dyn->load()) * 1.9
+                            + double(B.type->load()) * 11.3 + double(B.slope->load()) * 17.9 + double(B.placement->load()) * 23.1 + double(B.spec->load()) * 31.7);
+        }
+    if (std::abs(setup - autoSetup) > 1.0e-6)
+    {
+        autoSetup = setup;
+        autoAge = juce::jmin(autoAge, 0.3);
+    }
+
+    if (frozen || autoHold > 0 || autoIn.sum[0] / double(num) < 1.0e-6) return; // en silencio se queda como estaba
+    const double time = double(num) / currentSampleRate;
+    autoAge = juce::jmin(3.0, autoAge + time);
+    const double a = 1.0 - std::exp(-time / juce::jmax(0.05, autoAge));
+    double gain = 4.0;
+    for (size_t k = 0; k < 2; ++k)
+    {
+        autoIn.mean[k]  += a * (autoIn.sum[k] / double(num) - autoIn.mean[k]);
+        autoOut.mean[k] += a * (autoOut.sum[k] / double(num) - autoOut.mean[k]);
+        gain = juce::jmin(gain, std::sqrt(autoIn.mean[k] / juce::jmax(1.0e-10, autoOut.mean[k]))); // manda la mas baja: nunca queda mas fuerte
+    }
+    for (auto* side : { &autoIn, &autoOut })
+        side->held = juce::jmax(side->peak, side->held * float(std::exp(-time / 4.0)));
+    if (gain > 1.0) // subir, solo mientras los picos no pasen de los originales
+        gain = juce::jlimit(1.0, gain, double(autoIn.held / juce::jmax(1.0e-5f, autoOut.held)));
+    autoGainEnv = float(juce::jmax(0.25, gain));
 }
 
 void LoboEQ4AudioProcessor::getStateInformation(juce::MemoryBlock& destData)

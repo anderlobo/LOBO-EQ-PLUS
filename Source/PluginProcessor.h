@@ -130,6 +130,7 @@ public:
     std::array<float, ringSize> duckRing {};
     int ringPos = 0;
     float soloMix = 0.0f, duckSmDb = 0.0f;
+    bool duckHeard = false;
     int lastSoloBand = 0, soloPlace = 0, soloFreqBand = -1;
     float soloFreq = 1000.0f;
     static constexpr int scDelaySize = 8192;
@@ -182,7 +183,21 @@ private:
     std::array<float, numBands> envState {};
     juce::AudioBuffer<float> detectorBuffer;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> outGainSmoothed { 1.0f };
-    float autoGainEnv = 1.0f, autoPre = 0.0f, autoPost = 0.0f, bypassMix = 0.0f;
+    float autoGainEnv = 1.0f, bypassMix = 0.0f;
+    // Auto Gain: compara la entrada, con la misma latencia, y la salida
+    struct Loudness
+    {
+        std::array<std::array<float, 6>, 2> coef {};
+        std::array<std::array<std::array<float, 2>, 2>, 2> state {}; // etapa, canal
+        void prepare(double sr);
+        std::array<double, 2> sum {}, mean {}; // energia normal y percibida
+        float peak = 0.0f, held = 0.0f;
+        void add(float l, float r) noexcept;
+    };
+    Loudness autoIn, autoOut;
+    double autoAge = 0.0, autoSetup = 0.0;
+    int autoHold = 0;
+    void updateAutoGain(const juce::AudioBuffer<float>& out, int ringStart, int latency, bool frozen);
     int lastPhaseMode = -1;
 
 
