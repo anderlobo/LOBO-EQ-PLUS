@@ -760,6 +760,19 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
 
     showHints = juce::PropertiesFile(hintPrefs()).getBoolValue("showHints", true);
 
+    pillEdit.setFont(look::font(11.0f));
+    pillEdit.setJustification(juce::Justification::centredRight);
+    pillEdit.setBorder({});
+    pillEdit.setIndents(3, 0);
+    pillEdit.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff121014));
+    pillEdit.setColour(juce::TextEditor::textColourId, juce::Colours::white);
+    pillEdit.setColour(juce::TextEditor::outlineColourId, look::gold.withAlpha(0.5f));
+    pillEdit.setColour(juce::TextEditor::focusedOutlineColourId, look::gold.withAlpha(0.8f));
+    pillEdit.onReturnKey = [this] { closePillEdit(true); };
+    pillEdit.onEscapeKey = [this] { closePillEdit(false); };
+    pillEdit.onFocusLost = [this] { closePillEdit(true); };
+    addChildComponent(pillEdit);
+
     sendLookAndFeelChange(); // los textos de las perillas se crearon antes de tener el aspecto puesto
     selectBand(0);
     setBandPanelVisible(false);
@@ -775,6 +788,8 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
 
 LoboEQ4AudioProcessorEditor::~LoboEQ4AudioProcessorEditor()
 {
+    pillEdit.onFocusLost = nullptr;
+    pillEdit.setVisible(false);
     stopTimer();
     if (countedVisible) --visibleEditors;
     if (activeEditor == this) activeEditor = nullptr;
@@ -832,7 +847,7 @@ juce::String LoboEQ4AudioProcessorEditor::hintAt(juce::Point<int> pos)
         { &dynSlider,      "Dyn: cuánto se mueve la banda según el volumen" },
         { &atkSlider,      "Atk: rapidez con la que empieza a actuar" },
         { &relSlider,      "Rel: rapidez con la que deja de actuar" },
-        { &densitySlider,  "Density: bajo toca solo resonancias, alto toca zonas más anchas" },
+        { &densitySlider,  "Density: alto hace cortes estrechos, solo en lo que sobresale; bajo, zonas más anchas" },
         { &typeBox,        "Tipo de filtro" },
         { &slopeBox,       "Slope: pendiente del filtro (también Ctrl + clic en el nodo)" },
         { &placementBox,   "Dónde actúa: Stereo, Mid, Side, Left o Right" },
@@ -861,7 +876,7 @@ juce::String LoboEQ4AudioProcessorEditor::hintAt(juce::Point<int> pos)
         if (miniSoloRect.contains(p))  return u("Solo: clic para escuchar la zona; arrastra para moverla escuchándola");
         if (miniBypRect.contains(p))   return u("Bypass: apaga la banda");
         if (miniDelRect.contains(p))   return u(multiSelectedBands.size() > 1 ? "Borra las bandas seleccionadas" : "Borra la banda");
-        return u("Frecuencia, ganancia y Q de la banda");
+        return u("Arrastra un valor arriba o abajo, usa la rueda, o haz clic para escribirlo");
     }
     if (powerBtnRect.contains(p))    return u("Bypass general: apaga todo el plugin");
     if (outGainRect.contains(p))     return u("Volumen de salida: clic para la perilla, rueda para ajustar, doble clic para 0");
@@ -949,7 +964,7 @@ void LoboEQ4AudioProcessorEditor::paintGuide(juce::Graphics& g, juce::Rectangle<
         { "Arrastrar en vacío",    "seleccionar varias; Supr las borra" },
         { "Audífonos",             "escuchar la banda; arrástralos para moverla" },
         { "Perillas",              "despacio, pasos de 0.01; Shift, aún más fino" },
-        { "Clic en un valor",      "escribir el número: 1.12, 2k, 1.5k" },
+        { "Clic en un valor",      "escribirlo (1.12, 2k); en el nodo, también se arrastra" },
         { "Clic en 12 dB",         "rango de la curva: 6, 12 o 30 dB" } };
     const int count = int(std::size(rows));
     g.fillAll(juce::Colours::black.withAlpha(0.62f));
@@ -1354,7 +1369,7 @@ void LoboEQ4AudioProcessorEditor::loadPreset(int index)
 
     if (auto* p = audioProcessor.apvts.getParameter("gain_scale")) touch(p, p->getDefaultValue());
 
-    auto setBand = [&](int b, float freq, float gain, float q, int type, float dyn = 0.0f, float density = 50.0f)
+    auto setBand = [&](int b, float freq, float gain, float q, int type, float dyn = 0.0f, float density = 50.0f, bool spectral = false)
     {
         auto prefix = "band" + juce::String(b) + "_";
         if (auto* p = audioProcessor.apvts.getParameter(prefix + "freq"))    touch(p, p->convertTo0to1(freq));
@@ -1363,13 +1378,13 @@ void LoboEQ4AudioProcessorEditor::loadPreset(int index)
         if (auto* p = audioProcessor.apvts.getParameter(prefix + "type"))    touch(p, p->convertTo0to1(float(type)));
         if (auto* p = audioProcessor.apvts.getParameter(prefix + "dyn"))     touch(p, p->convertTo0to1(dyn));
         if (auto* p = audioProcessor.apvts.getParameter(prefix + "density")) touch(p, p->convertTo0to1(density));
-        if (auto* p = audioProcessor.apvts.getParameter(prefix + "spec"))    touch(p, density > 50.0f ? 1.0f : 0.0f);
+        if (auto* p = audioProcessor.apvts.getParameter(prefix + "spec"))    touch(p, spectral ? 1.0f : 0.0f);
         if (auto* p = audioProcessor.apvts.getParameter(prefix + "created")) touch(p, 1.0f);
     };
 
     if (index == 2)      { setBand(0, 95.0f, 0.0f, 1.0f, 3); setBand(1, 240.0f, -2.5f, 1.4f, 0, -2.0f, 30.0f); setBand(2, 3400.0f, 2.8f, 1.0f, 0); setBand(3, 11000.0f, 2.0f, 1.0f, 2); }
     else if (index == 3) { setBand(0, 32.0f, 0.0f, 1.0f, 3); setBand(1, 80.0f, 1.4f, 1.0f, 1); setBand(2, 2200.0f, -1.2f, 1.1f, 0, -1.5f); setBand(3, 12000.0f, 1.6f, 1.0f, 2); }
-    else if (index == 4) { setBand(0, 2800.0f, -2.0f, 2.5f, 0, -4.5f, 65.0f); setBand(1, 6500.0f, -2.2f, 3.2f, 0, -5.0f, 70.0f); }
+    else if (index == 4) { setBand(0, 2800.0f, -2.0f, 2.5f, 0, -4.5f, 30.0f, true); setBand(1, 6500.0f, -2.2f, 3.2f, 0, -5.0f, 25.0f, true); }
     else if (index == 5) { setBand(0, 38.0f, 0.0f, 0.75f, 3); setBand(1, 65.0f, 2.2f, 1.2f, 0); setBand(2, 190.0f, -2.0f, 1.8f, 0); }
 
     refreshSoloButton();
@@ -1380,14 +1395,14 @@ void LoboEQ4AudioProcessorEditor::loadPreset(int index)
 // Devuelve false si todavia no llego audio nuevo: el dibujo espera en vez de caer
 bool LoboEQ4AudioProcessorEditor::spectrumPair(const LoboEQ4AudioProcessor::AnalyzerRing& a, const LoboEQ4AudioProcessor::AnalyzerRing& b, Feed& feed)
 {
-    const int win = analyzerWindow(), n = win * 4; // relleno de ceros
-    if (anFft == nullptr || anFft->getSize() != n)
+    const int win = analyzerWindow(), n = analyzerFft();
+    if (anFft == nullptr || int(anWindow.size()) != win)
     {
         anFft = std::make_unique<juce::dsp::FFT>(juce::roundToInt(std::log2(double(n))));
         anWindow.resize(size_t(win));
         for (int i = 0; i < win; ++i)
         {
-            // Blackman-Harris: sin colas que ensucien los graves, y corta: los golpes marcan su nivel real
+            // Blackman-Harris: sin colas que ensucien los graves
             const double w = juce::MathConstants<double>::twoPi * double(i) / double(win);
             anWindow[size_t(i)] = float((0.35875 - 0.48829 * std::cos(w) + 0.14128 * std::cos(2.0 * w) - 0.01168 * std::cos(3.0 * w)) / 0.71750); // mismo area que Hann
         }
@@ -1434,12 +1449,12 @@ bool LoboEQ4AudioProcessorEditor::spectrumPair(const LoboEQ4AudioProcessor::Anal
 void LoboEQ4AudioProcessorEditor::updateTrace(const std::vector<float>& mags, Trace& trace, float dt, float floorDb)
 {
     const double sr = audioProcessor.getCurrentSampleRate();
-    const int win = analyzerWindow(), n = win * 4;
+    const int win = analyzerWindow(), n = analyzerFft();
     const double scale = 4.0 / double(win);
     // cae mas rapido cuanto mas lejos esta de lo que suena ahora, y se posa suave al llegar
     static constexpr float speeds[5] = { 0.25f, 0.5f, 1.0f, 2.0f, 4.0f };
     const float pace = speeds[juce::jlimit(0, 4, specSpeedBox.getSelectedId() - 1)] * dt;
-    const float rise = 1.0f - std::exp(-dt / 0.012f);
+    const float rise = 1.0f - std::exp(-dt / 0.032f); // un golpe muy corto no llega a marcar como una nota sostenida
     const float tilt = tiltDb();
 
     // 1) el pico de cada punto, sin promediar: un tono marca su nivel real en cualquier frecuencia
@@ -1496,7 +1511,7 @@ void LoboEQ4AudioProcessorEditor::updateTrace(const std::vector<float>& mags, Tr
         const float t = c >= l && c >= r ? c : 0.25f * l + 0.5f * c + 0.25f * r;
         float& v = trace[size_t(i)];
         if (t > v) v += (t - v) * rise;
-        else if (!frozen) v = juce::jmax(t, v - (10.0f / -floorDb + 0.5f * (v - t)) * pace);
+        else if (!frozen) v = juce::jmax(t, v - (9.0f / -floorDb + 0.45f * (v - t)) * pace);
     }
 }
 
@@ -1559,6 +1574,8 @@ void LoboEQ4AudioProcessorEditor::timerCallback()
 void LoboEQ4AudioProcessorEditor::runFrame()
 {
     if (dragPending) moveDraggedBand(dragPos);
+    if (pillEdit.isVisible() && pillEditing >= 0 && !pillValueRect[size_t(pillEditing)].isEmpty())
+        pillEdit.setBounds(pillValueRect[size_t(pillEditing)].toNearestInt());
     dropMissingBands();
     syncPresetName();
     undoButton.setEnabled(audioProcessor.undoManager.canUndo());
@@ -1986,12 +2003,10 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
             }
             return c.db;
         };
-        const auto staticStages = build(gain, freq);
         const float dynF = isDuck ? freq : LoboEQ4AudioProcessor::dynamicFreq(type, freq, dynOffset);
         const auto& restDb = cached(restCurves[size_t(b)], gain, freq);
         const bool still = totalBandGain == gain && dynF == freq;
         const auto& moveDb = still ? restDb : cached(moveCurves[size_t(b)], totalBandGain, dynF);
-        auto response = [&](float f, float) { return magnitude(staticStages, f); };
 
         juce::Colour placeCol = (place == 1) ? juce::Colour(0xffeab308) : (place == 2) ? juce::Colour(0xff38bdf8)
                               : (place == 3) ? juce::Colour(0xff22c55e) : (place == 4) ? juce::Colour(0xfff43f5e) : bandColours[size_t(b)];
@@ -2004,92 +2019,90 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
             used[size_t(juce::jlimit(0, 4, place))] = true;
             for (int idx = 0; idx < numPts; ++idx) sum[size_t(idx)] += moveDb[size_t(idx)];
         }
+
+        // Spectral: lo que baja o sube en cada frecuencia, tambien en la curva total
+        const bool spectral = !isDuck && type <= 2 && std::abs(dynRange) > 0.05f && audioProcessor.apvts.getRawParameterValue(prefix + "spec")->load() > 0.5f;
+        std::vector<float> specDb;
+        if (spectral && !bypassed && !globalByp)
+        {
+            constexpr int n = LoboEQ4AudioProcessor::numSpecSlices;
+            std::array<float, n> slice;
+            float most = 0.0f;
+            for (int s = 0; s < n; ++s)
+            {
+                slice[size_t(s)] = audioProcessor.currentSpecSliceDb[size_t(b)][size_t(s)].load();
+                most = juce::jmax(most, std::abs(slice[size_t(s)]));
+            }
+            if (most > 0.03f)
+            {
+                specDb.resize(size_t(numPts));
+                static const float span = std::log(2000.0f);
+                for (int idx = 0; idx < numPts; ++idx)
+                {
+                    const float at = std::log(xToFreq(area.getX() + float(idx), area) / 10.0f) / span * float(n - 1);
+                    const int mid = juce::roundToInt(at);
+                    float acc = 0.0f, weight = 0.0f;
+                    for (int s = mid - 2; s <= mid + 2; ++s)
+                    {
+                        const float d = float(s) - at, w = std::exp(-d * d);
+                        acc += w * slice[size_t(juce::jlimit(0, n - 1, s))];
+                        weight += w;
+                    }
+                    specDb[size_t(idx)] = acc / weight;
+                    sums[size_t(juce::jlimit(0, 4, place))][size_t(idx)] += specDb[size_t(idx)];
+                }
+            }
+        }
         const juce::Path curve = lightPath(numPts, area.getX(), [&](int i) { return curveY(restDb[size_t(i)]); });
         juce::Path fillPath(curve);
-        juce::Path dynFillPath = still ? curve : lightPath(numPts, area.getX(), [&](int i) { return curveY(moveDb[size_t(i)]); });
 
         fillPath.lineTo(area.getRight(), zeroY);
         fillPath.lineTo(area.getX(), zeroY);
         fillPath.closeSubPath();
         {
-            const float a = (bypassed || dimmedBySolo) ? 0.03f : (b == hoverBand ? 0.40f : (b == selectedBand && showBandPanel ? 0.28f : 0.17f));
+            const float a = (bypassed || dimmedBySolo) ? 0.03f : soloIdx == b ? 0.38f : (b == hoverBand ? 0.40f : (b == selectedBand && showBandPanel ? 0.28f : 0.17f));
             const float peakY = curveY(gain);
             const float farY = std::abs(peakY - zeroY) < 30.0f ? area.getBottom() : peakY;
             g.setGradientFill(juce::ColourGradient(col.withAlpha(a * 0.25f), 0, zeroY, col.withAlpha(a), 0, farY, false));
             g.fillPath(fillPath);
-            if (!bypassed && !dimmedBySolo && !(b == selectedBand && showBandPanel))
+            if (!bypassed && !dimmedBySolo && soloIdx != b && !(b == selectedBand && showBandPanel))
             {
                 g.setColour(col.withAlpha(b == hoverBand ? 0.9f : 0.38f));
                 g.strokePath(curve, juce::PathStrokeType(1.1f));
             }
         }
 
-        if (soloIdx == b)
+        if (!bypassed && !globalByp && !isDuck && !dimmedBySolo && std::abs(dynRange) > 0.05f && (type <= 4 || type == 7))
         {
-            juce::Path soloShadow;
-            const auto shape = LoboEQ4AudioProcessor::soloShape(type, q); // la misma zona que se oye
-            for (int idx = 0; idx < numPts; ++idx)
+            // hasta donde puede llegar la dinamica, muy tenue; y encima, lo que se mueve ahora
+            const float limitGain = juce::jlimit(-30.0f, 30.0f, gain + audioProcessor.bandRange(b));
+            const auto& limitDb = cached(rangeCurves[size_t(b)], limitGain, LoboEQ4AudioProcessor::dynamicFreq(type, freq, limitGain - gain));
+            auto between = [&](const std::vector<float>& from, auto&& to)
             {
-                float px = float(idx);
-                float f = xToFreq(area.getX() + px, area);
-                double power = 1.0;
-                for (int s = 0; s < 2; ++s)
-                    power *= LoboEQ4AudioProcessor::analogPower(LoboEQ4AudioProcessor::analogStage(shape.type, shape.slope, shape.type == 6 ? 0 : s, shape.q, 0.0f),
-                                                                double(f) / double(freq));
-                float dbSolo = float(10.0 * std::log10(juce::jmax(1.0e-20, power)));
-                float ySolo = curveY(dbSolo);
-                if (idx == 0) soloShadow.startNewSubPath(area.getX() + px, ySolo);
-                else          soloShadow.lineTo(area.getX() + px, ySolo);
+                juce::Path zone = lightPath(numPts, area.getX(), [&](int i) { return curveY(from[size_t(i)]); });
+                const juce::Path back = lightPath(numPts, 0.0f, [&](int i) { return curveY(to(numPts - 1 - i)); });
+                juce::Path::Iterator it(back);
+                const float right = area.getX() + float(numPts - 1);
+                while (it.next()) zone.lineTo(right - it.x1, it.y1);
+                zone.closeSubPath();
+                return zone;
+            };
+            const auto tone = spectral ? look::violet : col;
+            g.setColour(tone.withAlpha(b == selectedBand && showBandPanel ? 0.13f : 0.08f));
+            g.fillPath(between(restDb, [&](int i) { return limitDb[size_t(i)]; }));
+            if (!specDb.empty())
+            {
+                g.setColour(tone.withAlpha(0.42f));
+                g.fillPath(between(restDb, [&](int i) { return restDb[size_t(i)] + specDb[size_t(i)]; }));
             }
-            juce::Path soloFill(soloShadow);
-            soloFill.lineTo(area.getRight(), area.getBottom());
-            soloFill.lineTo(area.getX(), area.getBottom());
-            soloFill.closeSubPath();
-            g.setColour(juce::Colour(0x2838bdf8));
-            g.fillPath(soloFill);
-            g.setColour(juce::Colour(0xcc38bdf8));
-            g.strokePath(soloShadow, juce::PathStrokeType(1.6f));
-        }
-
-        if (!bypassed && !globalByp && std::abs(dynRange) > 0.05f)
-        {
-            if (audioProcessor.apvts.getRawParameterValue(prefix + "spec")->load() > 0.5f && type <= 2)
+            else if (!still)
             {
-                juce::Path top, fill;
-                bool drawing = false;
-                const int n = LoboEQ4AudioProcessor::numSpecSlices;
-                std::vector<float> base;
-                for (int s = 0; s < n; ++s)
-                {
-                    const float f = 10.0f * std::pow(2000.0f, float(s) / float(n - 1));
-                    const float x = freqToX(f, area), st = response(f, gain);
-                    const float off = audioProcessor.currentSpecSliceDb[size_t(b)][size_t(s)].load();
-                    const float y = curveY(st + off);
-                    const bool acting = std::abs(off) > 0.04f; // linea solo donde de verdad actua
-                    base.push_back(curveY(st));
-                    if (s == 0) fill.startNewSubPath(x, y); else fill.lineTo(x, y);
-                    if (acting) { if (drawing) top.lineTo(x, y); else top.startNewSubPath(x, y); }
-                    drawing = acting;
-                }
-                for (int s = n - 1; s >= 0; --s)
-                    fill.lineTo(freqToX(10.0f * std::pow(2000.0f, float(s) / float(n - 1)), area), base[size_t(s)]);
-                fill.closeSubPath();
-                g.setColour(look::violet.withAlpha(0.30f));
-                g.fillPath(fill);
-                g.setColour(look::violet);
-                g.strokePath(top, juce::PathStrokeType(1.2f));
-            }
-            else if (!isDuck)
-            {
-                dynFillPath.lineTo(area.getRight(), zeroY);
-                dynFillPath.lineTo(area.getX(), zeroY);
-                dynFillPath.closeSubPath();
-                g.setColour(juce::Colour(0xff38bdf8).withAlpha(0.16f));
-                g.fillPath(dynFillPath);
+                g.setColour(tone.withAlpha(0.20f));
+                g.fillPath(between(restDb, [&](int i) { return moveDb[size_t(i)]; }));
             }
         }
 
-        if (b == selectedBand && showBandPanel)
+        if ((b == selectedBand && showBandPanel && !dimmedBySolo) || soloIdx == b)
         {
             g.setColour(col.withAlpha(bypassed ? 0.4f : 0.85f));
             g.strokePath(curve, juce::PathStrokeType(1.6f));
@@ -2117,7 +2130,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         const auto grey = look::faint;
         auto thin = [&](int place, juce::Colour c)
         {
-            g.setColour((globalByp ? grey : c).withAlpha(0.85f));
+            g.setColour((globalByp ? grey : c).withAlpha(soloIdx >= 0 ? 0.22f : 0.85f));
             g.strokePath(channelPath(place), juce::PathStrokeType(1.5f, j));
         };
         if (ms) thin(2, juce::Colour(0xff38bdf8));
@@ -2126,12 +2139,15 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
 
         const juce::Path masterCurve = channelPath(main);
         const auto line = globalByp ? grey : look::gold; // gris con el plugin apagado
-        g.setColour(line.withAlpha(0.09f));
-        g.strokePath(masterCurve, juce::PathStrokeType(9.0f, j));
-        g.setColour(line.withAlpha(0.22f));
-        g.strokePath(masterCurve, juce::PathStrokeType(4.5f, j));
-        g.setColour(line);
-        g.strokePath(masterCurve, juce::PathStrokeType(2.0f, j));
+        if (soloIdx < 0)
+        {
+            g.setColour(line.withAlpha(0.09f));
+            g.strokePath(masterCurve, juce::PathStrokeType(9.0f, j));
+            g.setColour(line.withAlpha(0.22f));
+            g.strokePath(masterCurve, juce::PathStrokeType(4.5f, j));
+        }
+        g.setColour(line.withAlpha(soloIdx >= 0 ? 0.25f : 1.0f)); // en Solo no se oye la curva: queda de fondo
+        g.strokePath(masterCurve, juce::PathStrokeType(soloIdx >= 0 ? 1.4f : 2.0f, j));
     }
 
     // los puntos van encima de todas las curvas
@@ -2140,7 +2156,7 @@ void LoboEQ4AudioProcessorEditor::drawEQCurves(juce::Graphics& g, juce::Rectangl
         {
             const bool active = (b == selectedBand && showBandPanel) || isMulti;
             const float r = active || b == hoverBand ? 10.0f : 8.5f;
-            const auto node = col.withMultipliedSaturation(0.9f).withMultipliedAlpha(bypassed ? 0.45f : 1.0f);
+            const auto node = col.withMultipliedSaturation(0.9f).withMultipliedAlpha(bypassed ? 0.45f : soloIdx >= 0 && soloIdx != b ? 0.35f : 1.0f);
             g.setColour(node.withMultipliedAlpha(active || b == hoverBand ? 0.30f : 0.14f));
             g.fillEllipse(bx - r - 5.0f, by - r - 5.0f, (r + 5.0f) * 2.0f, (r + 5.0f) * 2.0f);
             g.setColour(juce::Colours::black.withAlpha(0.45f));
@@ -2240,14 +2256,129 @@ juce::Point<int> LoboEQ4AudioProcessorEditor::panelOrigin() const
     return { left, getHeight() - 38 - panelHeight() };
 }
 
+// Solo: una ventana de luz sobre la zona que se oye (-6 dB); lo demas queda en penumbra
+void LoboEQ4AudioProcessorEditor::drawSoloZone(juce::Graphics& g, juce::Rectangle<float> area, int band)
+{
+    const auto id = "band" + juce::String(band) + "_";
+    auto v = [&](const char* key) { return audioProcessor.apvts.getRawParameterValue(id + key)->load(); };
+    const auto shape = LoboEQ4AudioProcessor::soloShape(int(v("type")), v("q"));
+    const double freq = v("freq");
+    auto heard = [&](float x)
+    {
+        double power = 1.0;
+        for (int s = 0; s < 2; ++s)
+            power *= LoboEQ4AudioProcessor::analogPower(LoboEQ4AudioProcessor::analogStage(shape.type, shape.slope, shape.type == 6 ? 0 : s, shape.q, 0.0f),
+                                                        double(xToFreq(x, area)) / freq);
+        return power > 0.251;
+    };
+    float left = area.getRight(), right = area.getX();
+    for (float x = area.getX(); x <= area.getRight(); x += 1.0f)
+        if (heard(x)) { left = juce::jmin(left, x); right = juce::jmax(right, x); }
+    if (right <= left) return;
+
+    const auto shade = juce::Colour(0xff0a090d);
+    const float top = 45.0f, bottom = float(getHeight() - 34);
+    constexpr float soft = 34.0f; // la penumbra entra poco a poco
+    auto side = [&](float edge, float end)
+    {
+        const float dir = end < edge ? -1.0f : 1.0f;
+        g.setGradientFill(juce::ColourGradient(shade.withAlpha(0.20f), edge, 0, shade.withAlpha(0.60f), edge + dir * soft, 0, false));
+        g.fillRect(juce::Rectangle<float>::leftTopRightBottom(juce::jmin(edge, end), top, juce::jmax(edge, end), bottom));
+    };
+    if (left > area.getX() + 1.5f)      side(left, 0.0f);
+    if (right < area.getRight() - 1.5f) side(right, float(getWidth()));
+
+    const int place = int(v("placement"));
+    const auto col = place == 1 ? juce::Colour(0xffeab308) : place == 2 ? juce::Colour(0xff38bdf8) : place == 3 ? juce::Colour(0xff22c55e)
+                   : place == 4 ? juce::Colour(0xfff43f5e) : bandColours[size_t(band)];
+    juce::ColourGradient glow(col.withAlpha(0.0f), left, 0, col.withAlpha(0.0f), right, 0, false);
+    glow.addColour(juce::jlimit(0.05, 0.95, double((freqToX(float(freq), area) - left) / (right - left))), col.withAlpha(0.10f));
+    g.setGradientFill(glow);
+    g.fillRect(juce::Rectangle<float>::leftTopRightBottom(left, top, right, bottom));
+
+    for (float x : { left, right })
+    {
+        if (x <= area.getX() + 1.5f || x >= area.getRight() - 1.5f) continue;
+        juce::ColourGradient line(col.withAlpha(0.0f), 0, top, col.withAlpha(0.0f), 0, bottom, false);
+        line.addColour(0.18, col.withAlpha(0.55f));
+        line.addColour(0.75, col.withAlpha(0.55f));
+        g.setGradientFill(line);
+        g.fillRect(x - 0.5f, top, 1.0f, bottom - top);
+    }
+}
+
+int LoboEQ4AudioProcessorEditor::pillValueAt(juce::Point<float> p) const
+{
+    for (int i = 0; i < 3; ++i)
+        if (pillValueRect[size_t(i)].contains(p)) return i;
+    return -1;
+}
+
+// Un paso es lo minimo que cambia cada valor: 0.1 % en Hz, 0.01 dB, 0.2 % en Q (igual que las perillas)
+void LoboEQ4AudioProcessorEditor::nudgePill(int which, double steps)
+{
+    auto* p = audioProcessor.apvts.getParameter("band" + juce::String(selectedBand) + "_" + pillKeys[which]);
+    if (p == nullptr) return;
+    const double now = double(p->convertFrom0to1(p->getValue()));
+    if (std::abs(pillRunning - now) > juce::jmax(0.011, std::abs(now) * 0.002)) pillRunning = now;
+    if (which == 1) pillRunning += 0.01 * steps;
+    else            pillRunning *= std::exp((which == 0 ? 0.001 : 0.002) * steps);
+    const auto range = p->getNormalisableRange();
+    pillRunning = juce::jlimit(double(range.start), double(range.end), pillRunning);
+    p->setValueNotifyingHost(p->convertTo0to1(float(pillRunning)));
+    wakePill(selectedBand);
+}
+
+void LoboEQ4AudioProcessorEditor::openPillEdit(int which)
+{
+    if (pillBand < 0) return;
+    pillEditing = which;
+    pillEditBand = pillBand;
+    const auto key = "band" + juce::String(pillBand) + "_" + pillKeys[which];
+    const float now = audioProcessor.apvts.getRawParameterValue(key)->load();
+    pillEdit.setText(which == 0 ? (now < 1000.0f ? juce::String(now, 1) : juce::String(juce::roundToInt(now))) : juce::String(now, 2), false);
+    pillEdit.setBounds(pillValueRect[size_t(which)].toNearestInt());
+    pillEdit.setVisible(true);
+    pillEdit.toFront(true);
+    pillEdit.grabKeyboardFocus();
+    pillEdit.selectAll();
+    wakePill(pillBand);
+}
+
+void LoboEQ4AudioProcessorEditor::closePillEdit(bool keep)
+{
+    if (!pillEdit.isVisible()) return;
+    const auto text = pillEdit.getText().trim();
+    pillEdit.setVisible(false); // suelta el teclado: el DAW vuelve a recibir sus teclas
+    const auto id = "band" + juce::String(pillEditBand) + "_";
+    if (keep && text.containsAnyOf("0123456789") && audioProcessor.apvts.getRawParameterValue(id + "created")->load() > 0.5f)
+        if (auto* p = audioProcessor.apvts.getParameter(id + pillKeys[pillEditing]))
+            if (const float v = p->getValueForText(text); std::abs(v - p->getValue()) > 1.0e-6f)
+            {
+                newStep("Edit Value");
+                touch(p, v);
+            }
+    wakePill(pillEditBand);
+    repaint();
+}
+
 void LoboEQ4AudioProcessorEditor::drawNodeMiniPill(juce::Graphics& g, juce::Rectangle<float> area)
 {
+    const auto mouse = getMouseXYRelative().toFloat();
+    const double nowMs = juce::Time::getMillisecondCounterHiRes();
+    if (pillEdit.isVisible() || pillDrag >= 0 || soloGrab || (pillBand >= 0 && pillRect.contains(mouse) && isMouseOver(true)))
+        pillSeenMs = nowMs; // en uso: no se va
+    const bool open = showBandPanel && pillFor == selectedBand;
+    const float shown = juce::jlimit(0.0f, 1.0f, 1.0f - float(nowMs - pillSeenMs - (open || pillFor == hoverBand ? 4000.0 : 400.0)) / 250.0f);
+
     miniSoloRect = {}; miniBypRect = {}; miniDelRect = {}; pillRect = {}; pillTypeRect = {}; pillSlopeRect = {};
-    pillBand = hoverBand >= 0 ? hoverBand : (showBandPanel ? selectedBand : -1);
+    pillValueRect.fill({});
+    pillBand = shown > 0.0f ? pillFor : -1;
     if (pillBand < 0) return;
     const auto prefix = "band" + juce::String(pillBand) + "_";
     auto v = [&](const char* n) { return audioProcessor.apvts.getRawParameterValue(prefix + n)->load(); };
-    if (v("created") < 0.5f) return;
+    if (v("created") < 0.5f) { pillBand = -1; return; }
+    if (shown < 1.0f) g.beginTransparencyLayer(shown);
     auto choice = [&](const char* n)
     {
         auto* c = dynamic_cast<juce::AudioParameterChoice*>(audioProcessor.apvts.getParameter(prefix + n));
@@ -2278,8 +2409,11 @@ void LoboEQ4AudioProcessorEditor::drawNodeMiniPill(juce::Graphics& g, juce::Rect
     miniDelRect   = { px + 130.0f, py + 6.0f,  24.0f, 22.0f };
     pillSlopeRect = hasSlope ? juce::Rectangle<float>(px + 104.0f, py + 32.0f, 50.0f, 22.0f) : juce::Rectangle<float>();
 
-    const auto mouse = getMouseXYRelative().toFloat();
-    for (const auto& r : { miniBypRect, pillTypeRect, miniSoloRect, miniDelRect, pillSlopeRect })
+    const int rows = hasGain ? 3 : 2;
+    const float lineH = 16.0f, y0 = py + (ph - lineH * float(rows)) * 0.5f;
+    for (int i = 0; i < rows; ++i)
+        pillValueRect[size_t(i == 0 ? 0 : (hasGain ? i : 2))] = { px + 31.0f, y0 + lineH * float(i), 74.0f, lineH };
+    for (const auto& r : { miniBypRect, pillTypeRect, miniSoloRect, miniDelRect, pillSlopeRect, pillValueRect[0], pillValueRect[1], pillValueRect[2] })
         if (r.contains(mouse))
         {
             g.setColour(juce::Colours::white.withAlpha(0.10f));
@@ -2289,9 +2423,9 @@ void LoboEQ4AudioProcessorEditor::drawNodeMiniPill(juce::Graphics& g, juce::Rect
     juce::StringArray lines { (f < 1000.0f ? juce::String(f, 1) : juce::String(juce::roundToInt(f))) + " Hz" };
     if (hasGain) lines.add((gain > 0.0f ? "+" : "") + juce::String(gain, 2) + " dB");
     lines.add("Q: " + juce::String(v("q"), 2));
-    const float lineH = 16.0f, y0 = py + (ph - lineH * float(lines.size())) * 0.5f;
     for (int i = 0; i < lines.size(); ++i)
     {
+        if (pillEdit.isVisible() && pillEditing == (i == 0 ? 0 : (hasGain ? i : 2))) continue; // ahi esta el cuadro de texto
         g.setColour(juce::Colours::white.withAlpha(i == 0 ? 0.95f : 0.78f));
         g.setFont(look::font(11.0f));
         g.drawText(lines[i], int(px) + 30, int(y0 + lineH * float(i)), 72, int(lineH), juce::Justification::centredRight);
@@ -2310,6 +2444,7 @@ void LoboEQ4AudioProcessorEditor::drawNodeMiniPill(juce::Graphics& g, juce::Rect
         g.drawText((v("slope") < 0.5f && !hasSixDb(kind) ? juce::String("12 dB/oct") : choice("slope")).upToFirstOccurrenceOf("/", false, false), pillSlopeRect.withTrimmedRight(15.0f).toNearestInt(), juce::Justification::centredRight);
         icons::arrow(g, { pillSlopeRect.getRight() - 7.0f, pillSlopeRect.getCentreY() + 0.5f }, 0, ink);
     }
+    if (shown < 1.0f) g.endTransparencyLayer();
 }
 
 bool LoboEQ4AudioProcessorEditor::valueShown(juce::Slider& s) const
@@ -2471,6 +2606,8 @@ void LoboEQ4AudioProcessorEditor::paint(juce::Graphics& g)
 
     juce::Rectangle<float> graphArea(8.0f, 54.0f, float(getWidth() - 48), float(getHeight() - 88));
     drawSpectrum(g, graphArea);
+    if (const int solo = audioProcessor.soloBand.load(); solo >= 0 && audioProcessor.apvts.getRawParameterValue("band" + juce::String(solo) + "_created")->load() > 0.5f)
+        drawSoloZone(g, graphArea, solo); // debajo de las curvas: apaga lo que no se oye
     drawEQCurves(g, graphArea);
 
     if (isMarqueeSelecting)
@@ -2729,6 +2866,14 @@ void LoboEQ4AudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
     {
         if (pillBand != selectedBand || !showBandPanel)
             selectBand(pillBand);
+        if (const int which = pillValueAt(e.position); which >= 0) // arrastrar cambia el valor; un clic lo deja escribir
+        {
+            pillDrag = which;
+            pillMoved = false;
+            pillPace.start(e.position);
+            pillRunning = double(audioProcessor.apvts.getRawParameterValue("band" + juce::String(selectedBand) + "_" + pillKeys[which])->load());
+            return;
+        }
         if (pillTypeRect.contains(e.position))  { showPillMenu("type", pillTypeRect);   return; }
         if (pillSlopeRect.contains(e.position)) { showPillMenu("slope", pillSlopeRect); return; }
         if (miniSoloRect.contains(e.position))
@@ -2837,6 +2982,7 @@ void LoboEQ4AudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
         }
         newStep("Move Band");
         beginDrag(b, e.position);
+        wakePill(b);
         selectBand(b);
         setBandPanelVisible(true);
         resized();
@@ -2898,6 +3044,20 @@ void LoboEQ4AudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
 
 void LoboEQ4AudioProcessorEditor::mouseDrag(const juce::MouseEvent& e)
 {
+    if (pillDrag >= 0)
+    {
+        if (!pillMoved && std::abs(e.getDistanceFromDragStartY()) < 2) return;
+        if (!pillMoved)
+        {
+            pillMoved = true;
+            newStep("Edit Value");
+            holdParam("band" + juce::String(selectedBand) + "_" + pillKeys[pillDrag]);
+        }
+        nudgePill(pillDrag, pillPace.move(e.position, false, e.mods.isShiftDown()));
+        repaint();
+        return;
+    }
+
     if (draggingOutGain)
     {
         outRunning = juce::jlimit(-96.0, 24.0, outRunning + 0.01 * outDrag.move(e.position, false, e.mods.isShiftDown() || e.mods.isCtrlDown()));
@@ -3006,6 +3166,7 @@ void LoboEQ4AudioProcessorEditor::moveDraggedBand(juce::Point<float> position)
         if (onZeroLine(typeOf(s.band))) continue;
         if (auto* p = audioProcessor.apvts.getParameter(pfx + "gain")) p->setValueNotifyingHost(p->convertTo0to1(juce::jlimit(-30.0f, 30.0f, s.gain + change)));
     }
+    wakePill(draggingBand);
     if (panelOrigin() != lastPanelOrigin) resized();
     repaint(0, 44, getWidth(), getHeight() - 78); // el nodo sigue al mouse sin esperar al siguiente cuadro
 }
@@ -3048,6 +3209,7 @@ void LoboEQ4AudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e)
             if (auto* p = audioProcessor.apvts.getParameter(prefix + "sc"))        touch(p, 0.0f);
             if (auto* p = audioProcessor.apvts.getParameter(prefix + "created"))   touch(p, 1.0f);
 
+            wakePill(b);
             selectBand(b);
             setBandPanelVisible(true);
             resized();
@@ -3065,10 +3227,28 @@ void LoboEQ4AudioProcessorEditor::mouseWheelMove(const juce::MouseEvent& e, cons
         return;
     }
     if (showAnalyzerPopup && analyzerPopup().contains(at)) return;
+    if (const int which = pillBand >= 0 ? pillValueAt(at) : -1; which == 0 || which == 1) // sobre un valor del cuadrito, la rueda lo cambia
+    {
+        if (pillBand != selectedBand || !showBandPanel) selectBand(pillBand);
+        const int key = -10 - pillBand * 3 - which;
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        if (wheelBand != key || now - wheelMs > 700.0) newStep("Edit Value");
+        wheelBand = key;
+        wheelMs = now;
+        if (auto* p = audioProcessor.apvts.getParameter("band" + juce::String(pillBand) + "_" + pillKeys[which]))
+        {
+            p->beginChangeGesture();
+            nudgePill(which, double(wheel.isReversed ? -wheel.deltaY : wheel.deltaY) / 0.234 * wheelPace.next(e.mods.isShiftDown()));
+            p->endChangeGesture();
+        }
+        repaint();
+        return;
+    }
     // la rueda ajusta el nodo que esta debajo del mouse; si no hay ninguno, la banda abierta
     int band = nodeAt(at);
     if (band < 0) band = pillBand >= 0 && pillRect.contains(at) ? pillBand : (showBandPanel ? selectedBand : -1);
     if (band < 0) return;
+    wakePill(band);
     const double nowMs = juce::Time::getMillisecondCounterHiRes();
     if (band != wheelBand || nowMs - wheelMs > 700.0) newStep("Q"); // un giro seguido de la rueda es un solo paso
     const float nowQ = audioProcessor.apvts.getRawParameterValue("band" + juce::String(band) + "_q")->load();
@@ -3091,6 +3271,9 @@ void LoboEQ4AudioProcessorEditor::mouseMove(const juce::MouseEvent& e)
     if (!pillRect.contains(e.position)) // se marca el mismo nodo que agarraria un clic
         if (const int found = nodeAt(e.position); found >= 0 || !pillRect.expanded(16.0f).contains(e.position))
             hoverBand = found;
+    if (hoverBand >= 0 && nodeAt(e.position) == hoverBand) wakePill(hoverBand);
+    const bool value = pillBand >= 0 && pillValueAt(e.position) >= 0;
+    setMouseCursor(value ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
 
     if (e.position.getDistanceFrom(lastMousePos) > 6.0f)
     {
@@ -3116,6 +3299,14 @@ void LoboEQ4AudioProcessorEditor::mouseExit(const juce::MouseEvent&)
 
 void LoboEQ4AudioProcessorEditor::mouseUp(const juce::MouseEvent& e)
 {
+    if (pillDrag >= 0)
+    {
+        const int which = std::exchange(pillDrag, -1);
+        releaseParams();
+        if (pillMoved) audioProcessor.apvts.copyState();
+        else           openPillEdit(which);
+        return;
+    }
     if (dragPending) moveDraggedBand(dragPos);
     if (soloGrab)
     {

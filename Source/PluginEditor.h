@@ -167,6 +167,7 @@ private:
     void drawSpectrum(juce::Graphics& g, juce::Rectangle<float> area);
     void drawEQCurves(juce::Graphics& g, juce::Rectangle<float> area);
     void drawNodeMiniPill(juce::Graphics& g, juce::Rectangle<float> area);
+    void drawSoloZone(juce::Graphics& g, juce::Rectangle<float> area, int band);
     void drawMeters(juce::Graphics& g, juce::Rectangle<float> area);
 
     LoboEQ4AudioProcessor& audioProcessor;
@@ -191,8 +192,9 @@ private:
     std::vector<float> anWindow, anTime, anMagA, anMagB;
     int analyzerWindow() const // muestras que mira cada analisis; a frecuencias de muestreo altas, el doble
     {
-        return (256 << juce::jlimit(1, 4, specResBox.getSelectedId())) * (audioProcessor.getCurrentSampleRate() > 60000.0 ? 2 : 1);
+        return (384 << juce::jlimit(1, 4, specResBox.getSelectedId())) * (audioProcessor.getCurrentSampleRate() > 60000.0 ? 2 : 1);
     }
+    int analyzerFft() const { return juce::nextPowerOfTwo(analyzerWindow() * 2); } // con ceros detras: la curva sale redonda
     std::vector<juce::dsp::Complex<float>> anIn, anOut;
     struct Feed { juce::uint32 lastA = 0, lastB = 0; double heardMs = 0.0; float dt = 0.0f; };
     Feed mainFeed, scFeed;
@@ -216,7 +218,7 @@ private:
     std::array<float, 4> backdropKey {};
     void drawBackdrop(juce::Graphics&);
     struct CurveCache { std::array<float, 9> key {}; std::vector<float> db; };
-    std::array<CurveCache, LoboEQ4AudioProcessor::numBands> restCurves, moveCurves;
+    std::array<CurveCache, LoboEQ4AudioProcessor::numBands> restCurves, moveCurves, rangeCurves;
     float refinePeak(float approx);
     void updateTrace(const std::vector<float>& magnitudes, Trace&, float dt, float floorDb);
 
@@ -229,6 +231,20 @@ private:
 
     int hoverBand = -1, pillBand = -1;
     juce::Rectangle<float> pillRect, pillTypeRect, pillSlopeRect;
+    // el cuadrito del nodo se va solo a los 4 segundos; sus valores se arrastran, giran con la rueda o se escriben
+    std::array<juce::Rectangle<float>, 3> pillValueRect {};
+    static constexpr const char* pillKeys[3] = { "freq", "gain", "q" };
+    int pillFor = -1, pillDrag = -1, pillEditing = -1, pillEditBand = -1;
+    bool pillMoved = false;
+    double pillSeenMs = 0.0, pillRunning = 0.0;
+    FineDrag pillPace;
+    struct ValueEditor : juce::TextEditor { void mouseDoubleClick(const juce::MouseEvent&) override { selectAll(); } };
+    ValueEditor pillEdit;
+    void wakePill(int band) { pillFor = band; pillSeenMs = juce::Time::getMillisecondCounterHiRes(); }
+    int pillValueAt(juce::Point<float> p) const;
+    void nudgePill(int which, double steps);
+    void openPillEdit(int which);
+    void closePillEdit(bool keep);
     juce::Point<int> lastPanelOrigin;
     juce::Point<float> nodePos(int band) const;
     juce::Point<int> panelOrigin() const;

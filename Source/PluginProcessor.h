@@ -13,6 +13,7 @@ public:
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
+    void reset() override { startAgain.store(true); } // el DAW corto el audio: al volver no debe sonar lo de antes
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
@@ -101,7 +102,7 @@ public:
     // Buffer circular para el analizador: el editor lee la ventana mas reciente en cada cuadro
     struct AnalyzerRing
     {
-        static constexpr int size = 1 << 15;
+        static constexpr int size = 1 << 16;
         std::array<std::atomic<float>, size> data {};
         std::atomic<juce::uint32> written { 0 };
         void push(float x) noexcept
@@ -185,6 +186,16 @@ private:
     juce::AudioBuffer<float> detectorBuffer;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> outGainSmoothed { 1.0f };
     float autoGainEnv = 1.0f, bypassMix = 0.0f;
+
+    // Vuelta despues de que el DAW apague el plugin desde su propio boton (deja de llamarlo un rato)
+    std::atomic<bool> startAgain { false };
+    double lastBlockMs = 0.0;
+    juce::int64 nextPosition = -1;
+    float recentInput = 0.0f; // nivel de los ultimos 50 ms: dice si el corte fue con sonido
+    int comeBack = -1;        // muestras desde la vuelta; -1 = nada que hacer
+    bool hostPaused(int numSamples);
+    void startOver();
+    void blendComeBack(juce::AudioBuffer<float>& main, int ringStart, int latency);
     // Auto Gain: compara la entrada, con la misma latencia, y la salida
     struct Loudness
     {

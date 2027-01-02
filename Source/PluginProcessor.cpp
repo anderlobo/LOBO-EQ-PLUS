@@ -366,6 +366,9 @@ void LoboEQ4AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock
     oversampler.reset();
     detectorBuffer.setSize(2, juce::jmax(64, samplesPerBlock));
     outGainSmoothed.reset(currentSampleRate, 0.02);
+    startAgain.store(true); // si ya estaba sonando, la vuelta entra con fundido
+    lastBlockMs = 0.0;
+    nextPosition = -1;
     autoGainEnv = 1.0f;
     autoAge = 0.0;
     autoIn = {};
@@ -818,6 +821,74 @@ void LoboEQ4AudioProcessor::processLinear(float* l, float* r, int num)
 
 void LoboEQ4AudioProcessor::releaseResources() {}
 
+// Algunos DAW, al apagar un efecto, solo dejan de llamarlo. Se nota en el reloj y en que la cancion siguio sin nosotros;
+// si la cancion sigue justo donde quedo (un proyecto pesado, una exportacion lenta) no hubo pausa
+bool LoboEQ4AudioProcessor::hostPaused(int numSamples)
+{
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    const double away = lastBlockMs > 0.0 ? now - lastBlockMs : 0.0;
+    lastBlockMs = now;
+    bool followsOn = isNonRealtime();
+    juce::int64 position = -1;
+    if (auto* head = getPlayHead())
+        if (const auto info = head->getPosition(); info.hasValue() && info->getIsPlaying() && info->getTimeInSamples().hasValue())
+        {
+            position = *info->getTimeInSamples();
+            followsOn = followsOn || (nextPosition >= 0 && std::abs(position - nextPosition) <= 2);
+        }
+    nextPosition = position >= 0 ? position + numSamples : -1;
+    return startAgain.exchange(false) || (away > 250.0 && !followsOn);
+}
+
+// Borra todo el audio guardado (filtros, retrasos y lineas de Linear); los ajustes y los filtros calculados se quedan
+void LoboEQ4AudioProcessor::startOver()
+{
+    comeBack = recentInput > 1.0e-3f && !isNonRealtime() ? 0 : -1; // si no sonaba nada no hay corte que suavizar
+    recentInput = 0.0f;
+    for (auto& band : filters) for (auto& f : band) f.reset();
+    for (auto& f : soloFilters) f.reset();
+    for (auto& d : detectors) d = {};
+    oversampler.reset();
+    for (auto& r : dryRing) r.fill(0.0f);
+    for (auto& r : specInRing) r.fill(0.0f);
+    for (auto& d : scDelay) d.fill(0.0f);
+    duckRing.fill(0.0f);
+    duckEnv.fill(0.0f);
+    duckHold.fill(0);
+    duckSmDb = 0.0f;
+    for (auto& f : scFilters) f = {};
+    envState.fill(0.0f);
+    dynSm.fill(0.0f);
+    holdLeft.fill(0);
+    for (auto& e : specEnv) e.fill(0.0f);
+    for (auto& e : specGain) e.fill(0.0f);
+    for (auto& t : specTarget) t.fill(0.0f);
+    specCells = {};
+    specBusy = false;
+    for (auto& b : linInBuf) b.fill(0.0f);
+    std::fill(linOut.begin(), linOut.end(), 0.0f);
+    std::fill(linTail.begin(), linTail.end(), 0.0f);
+    std::fill(linAcc.begin(), linAcc.end(), juce::dsp::Complex<float>());
+    autoHold = latencyFor(int(pPhaseMode->load())) + int(currentSampleRate * 0.05);
+}
+
+// Con el efecto apagado el DAW pasaba el sonido directo: se sale de el con un fundido y el nuestro entra con otro
+// justo cuando ya tiene audio, sin clic. En Linear queda en medio el hueco de su latencia, que nadie puede llenar
+void LoboEQ4AudioProcessor::blendComeBack(juce::AudioBuffer<float>& main, int ringStart, int latency)
+{
+    if (comeBack < 0) return;
+    const float in = float(currentSampleRate * 0.010), out = latency > int(in) ? float(currentSampleRate * 0.025) : in;
+    auto ease = [](float x) { x = juce::jlimit(0.0f, 1.0f, x); return x * x * (3.0f - 2.0f * x); };
+    for (int i = 0; i < main.getNumSamples(); ++i, ++comeBack)
+    {
+        const float wet = ease(float(comeBack - latency) / in);
+        const float live = latency > int(in) ? 1.0f - ease(float(comeBack) / out) : 1.0f - wet;
+        for (int c = 0; c < juce::jmin(2, main.getNumChannels()); ++c)
+            main.getWritePointer(c)[i] = wet * main.getReadPointer(c)[i] + live * dryRing[size_t(c)][size_t((ringStart + i) & (ringSize - 1))];
+    }
+    if (float(comeBack - latency) >= in) comeBack = -1;
+}
+
 static void runBiquad(const std::array<float, 6>& k, std::array<float, 2>& z, float* data, int num)
 {
     for (int i = 0; i < num; ++i)
@@ -1158,6 +1229,8 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
     int totalSamples = mainBus.getNumSamples();
     bool isStereo = mainBus.getNumChannels() > 1;
     mono = !isStereo;
+    if (hostPaused(totalSamples)) startOver();
+    recentInput = juce::jmax(mainBus.getMagnitude(0, totalSamples), recentInput * std::exp(-float(totalSamples) / float(currentSampleRate * 0.05)));
 
     const int ringStart = ringPos;
     for (int i = 0; i < totalSamples; ++i)
@@ -1392,6 +1465,8 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
                 }
             }
     }
+
+    blendComeBack(mainBus, ringStart, baseLat);
 
     outPeakL.store(juce::jmax(outPeakL.load(), mainBus.getMagnitude(0, 0, totalSamples)));
     outPeakR.store(juce::jmax(outPeakR.load(), mainBus.getMagnitude(isStereo ? 1 : 0, 0, totalSamples)));
@@ -1760,7 +1835,7 @@ void LoboEQ4AudioProcessor::runSpectral(float* l, float* r, const float* sl, con
 }
 
 // Cada zona de la banda se compara con su entorno y solo se toca lo que sobresale.
-// Density baja = solo resonancias; alta = zonas mas anchas y mas profundas.
+// Density alta = hoyos estrechos, solo lo que sobresale mucho; baja = zonas mas anchas.
 void LoboEQ4AudioProcessor::processSpectralFrame(bool haveSC)
 {
     bool scNeeded = false;
@@ -1888,7 +1963,7 @@ void LoboEQ4AudioProcessor::processSpectralFrame(bool haveSC)
 
             const float d = B.density->load() * 0.01f;
             // cuanto debe sobresalir para empezar y cuanto mas para actuar por completo
-            const float margin = d < 0.5f ? 7.0f - 7.0f * d : 3.5f - 25.0f * (d - 0.5f), span = 10.0f - 2.0f * d;
+            const float margin = 6.0f + 3.0f * d, span = 11.0f;
             const bool manual = B.thrAuto->load() < 0.5f;
             const float thr = B.thr->load();
             constexpr float perOct = float(specPerOct);
@@ -1915,7 +1990,7 @@ void LoboEQ4AudioProcessor::processSpectralFrame(bool haveSC)
                 const float over = juce::jlimit(0.0f, 1.0f, (level[size_t(i)] - around - margin) / span);
                 raw[size_t(i)] = awake * over * over * (3.0f - 2.0f * over);
             }
-            const float reach = 0.3f + 4.0f * d * d;
+            const float reach = 0.25f + 3.2f * (1.0f - d) * (1.0f - d) * (1.0f - d);
             SpecPoints wide {};
             for (int i = 0; i < numSpecPoints; ++i)
                 for (int o = -4; o <= 4; ++o)
@@ -1924,9 +1999,9 @@ void LoboEQ4AudioProcessor::processSpectralFrame(bool haveSC)
             const float up = 1.0f - std::exp(-1.0f / (hopRate * 0.006f)), down = 1.0f - std::exp(-1.0f / (hopRate * 0.050f));
             for (int i = 0; i < numSpecPoints; ++i)
             {
-                // curva continua entre zonas vecinas: sin picos aislados que suenen como silbidos
+                // curva continua entre zonas vecinas (un hoyo solo mide 1/6 de octava): sin picos aislados que suenen como silbidos
                 auto w = [&](int o) { return wide[size_t(juce::jlimit(0, numSpecPoints - 1, i + o))]; };
-                const float soft = 0.375f * w(0) + 0.25f * (w(-1) + w(1)) + 0.0625f * (w(-2) + w(2));
+                const float soft = juce::jmin(1.0f, 0.7f * w(0) + 0.35f * (w(-1) + w(1)) + 0.08f * (w(-2) + w(2)));
                 const float want = range * shape[size_t(i)] * soft;
                 float& now = specGain[size_t(b)][size_t(i)];
                 now += (std::abs(want) > std::abs(now) ? up : down) * (want - now);
