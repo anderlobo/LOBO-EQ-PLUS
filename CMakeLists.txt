@@ -45,6 +45,15 @@ target_sources(LoboEQ4
         Source/PluginProcessor.h
         Source/PluginEditor.cpp
         Source/PluginEditor.h
+        Source/LoboLook.cpp
+        Source/LoboLook.h
+)
+
+# Letra del plugin (Inter, licencia libre en Fonts/LICENSE-Inter.txt)
+juce_add_binary_data(LoboFonts SOURCES
+    Fonts/Inter-Regular.ttf
+    Fonts/Inter-Medium.ttf
+    Fonts/Inter-SemiBold.ttf
 )
 
 target_compile_definitions(LoboEQ4
@@ -56,6 +65,7 @@ target_compile_definitions(LoboEQ4
 
 target_link_libraries(LoboEQ4
     PRIVATE
+        LoboFonts
         juce::juce_audio_utils
         juce::juce_dsp
     PUBLIC

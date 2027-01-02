@@ -7,21 +7,7 @@
 #include <map>
 #include <optional>
 #include "PluginProcessor.h"
-
-class LoboLookAndFeel : public juce::LookAndFeel_V4
-{
-public:
-    void drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
-                          float sliderPos, float rotaryStartAngle, float rotaryEndAngle,
-                          juce::Slider& slider) override;
-    void drawButtonBackground(juce::Graphics&, juce::Button&, const juce::Colour&, bool over, bool down) override;
-    void drawComboBox(juce::Graphics&, int w, int h, bool down, int bx, int by, int bw, int bh, juce::ComboBox&) override;
-    void drawToggleButton(juce::Graphics&, juce::ToggleButton&, bool over, bool down) override;
-    void drawButtonText(juce::Graphics&, juce::TextButton&, bool over, bool down) override;
-    void positionComboBoxText(juce::ComboBox&, juce::Label&) override;
-    void drawPopupMenuBackground(juce::Graphics&, int w, int h) override;
-    juce::Font getTextButtonFont(juce::TextButton&, int) override { return juce::FontOptions(12.0f, juce::Font::bold); }
-};
+#include "LoboLook.h"
 
 // Lista de presets que tambien avisa al elegir el que ya esta puesto
 class PresetBox : public juce::ComboBox
@@ -126,6 +112,9 @@ private:
     float wheelQ = 1.0f; // sin redondear, para que los pasos muy pequenos tambien sumen
     void paintAbout(juce::Graphics&, juce::Rectangle<int> bounds);
     AboutBox about;
+    bool guidePage = false; // la misma ventana sirve para la guia rapida
+    void paintGuide(juce::Graphics&, juce::Rectangle<int> bounds);
+    juce::SharedResourcePointer<look::Faces> faces; // mantiene la letra cargada mientras la ventana exista
     bool deleteWasDown = false, soloGrab = false, soloMoved = false;
     int soloBefore = -1;
     juce::Point<float> soloStart, dragOffset;
@@ -161,7 +150,7 @@ private:
     void finishKnobs();
     void nudgeOutput(float notches, bool fine);
     void showOutputKnob(bool show);
-    juce::Rectangle<float> analyzerPopup() const { return { analyzerBtnRect.getX() - 40.0f, float(getHeight() - 216), 246.0f, 176.0f }; }
+    juce::Rectangle<float> analyzerPopup() const { return { analyzerBtnRect.getRight() - 222.0f, float(getHeight() - 250), 232.0f, 208.0f }; }
     juce::Rectangle<float> outPopup() const { return { float(getWidth() - 100), float(getHeight() - 156), 92.0f, 114.0f }; }
     float unscaled(float shownDb, float fallback) const
     {
@@ -202,7 +191,7 @@ private:
     std::vector<float> anWindow, anTime, anMagA, anMagB;
     int analyzerWindow() const // muestras que mira cada analisis; a frecuencias de muestreo altas, el doble
     {
-        return (512 << juce::jlimit(1, 4, specResBox.getSelectedId())) * (audioProcessor.getCurrentSampleRate() > 60000.0 ? 2 : 1);
+        return (256 << juce::jlimit(1, 4, specResBox.getSelectedId())) * (audioProcessor.getCurrentSampleRate() > 60000.0 ? 2 : 1);
     }
     std::vector<juce::dsp::Complex<float>> anIn, anOut;
     struct Feed { juce::uint32 lastA = 0, lastB = 0; double heardMs = 0.0; float dt = 0.0f; };
@@ -250,6 +239,7 @@ private:
     bool showDynSection = false;
     float viewRangeDb = 12.0f;
 
+    bool frozen = false; // Freeze: la curva no cae y guarda los maximos
     bool specPre = true, specPost = true, specSC = false, specCollision = true;
     bool showAnalyzerPopup = false;
 
@@ -265,9 +255,11 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> autoGainAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> phaseAtt;
 
-    juce::ComboBox specResBox, specSpeedBox, specRangeBox;
-    juce::Slider specTiltSlider;
-    juce::ToggleButton specPreBtn { "Pre" }, specPostBtn { "Post" }, specSCBtn { "SC" }, specColBtn { "Col" };
+    juce::ComboBox specResBox, specSpeedBox, specRangeBox, specTiltBox;
+    juce::ToggleButton specPreBtn { "Pre" }, specPostBtn { "Post" }, specSCBtn { "SC" }, specColBtn { "Collisions" }, freezeBtn { "Freeze" };
+    static constexpr float tilts[5] = { 0.0f, 1.5f, 3.0f, 4.5f, 6.0f }; // dB por octava
+    float tiltDb() const { return tilts[juce::jlimit(0, 4, specTiltBox.getSelectedId() - 1)]; }
+    void showAnalyzerPanel(bool show);
 
     FineSlider freqSlider, gainSlider, qSlider, dynSlider, atkSlider, relSlider, densitySlider, thrSlider, scSlider, gainScaleSlider, outKnob;
     juce::ComboBox typeBox, slopeBox, placementBox;
