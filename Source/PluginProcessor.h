@@ -110,12 +110,13 @@ public:
             data[w & (size - 1)].store(x, std::memory_order_relaxed);
             written.store(w + 1, std::memory_order_release);
         }
-        void copyLatest(float* dst, int n) const noexcept
+        void copyUpTo(juce::uint32 end, float* dst, int n) const noexcept
         {
-            const auto start = written.load(std::memory_order_acquire) - juce::uint32(n);
+            const auto start = end - juce::uint32(n);
             for (int i = 0; i < n; ++i)
                 dst[i] = data[(start + juce::uint32(i)) & (size - 1)].load(std::memory_order_relaxed);
         }
+        void copyLatest(float* dst, int n) const noexcept { copyUpTo(written.load(std::memory_order_acquire), dst, n); }
     };
     std::array<float, numBands> smF {}, smG {}, smQ {};
     std::array<float, numBands> dynFade {}; // 0 = la banda la mueve Spectral/Duck, 1 = dinamica normal

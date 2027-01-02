@@ -199,13 +199,15 @@ private:
     static float pointFreq(int i) { return 10.0f * std::pow(maxFreq / 10.0f, float(i) / float(numPoints - 1)); }
     static int pointIndex(float f) { return juce::jlimit(0, numPoints - 1, juce::roundToInt(std::log(f / 10.0f) / std::log(maxFreq / 10.0f) * float(numPoints - 1))); }
     std::unique_ptr<juce::dsp::FFT> anFft;
-    std::vector<float> anWindow, anTime, anMagA, anMagB, anWeights;
-    struct Zone { int first = 0, count = 0, offset = 0; double weight = 0.0; };
-    std::array<Zone, numPoints> anZones {};
-    std::array<double, 3> anZoneKey {};
+    std::vector<float> anWindow, anTime, anMagA, anMagB;
+    int analyzerWindow() const // muestras que mira cada analisis; a frecuencias de muestreo altas, el doble
+    {
+        return (512 << juce::jlimit(1, 4, specResBox.getSelectedId())) * (audioProcessor.getCurrentSampleRate() > 60000.0 ? 2 : 1);
+    }
     std::vector<juce::dsp::Complex<float>> anIn, anOut;
-    void spectrumPair(const LoboEQ4AudioProcessor::AnalyzerRing& a, juce::uint32& lastA,
-                      const LoboEQ4AudioProcessor::AnalyzerRing& b, juce::uint32& lastB);
+    struct Feed { juce::uint32 lastA = 0, lastB = 0; double heardMs = 0.0; float dt = 0.0f; };
+    Feed mainFeed, scFeed;
+    bool spectrumPair(const LoboEQ4AudioProcessor::AnalyzerRing& a, const LoboEQ4AudioProcessor::AnalyzerRing& b, Feed&);
 
     // ritmo de dibujo: la interfaz nunca debe dejar sin tiempo al DAW
     void runFrame();
@@ -226,7 +228,6 @@ private:
     void drawBackdrop(juce::Graphics&);
     struct CurveCache { std::array<float, 9> key {}; std::vector<float> db; };
     std::array<CurveCache, LoboEQ4AudioProcessor::numBands> restCurves, moveCurves;
-        juce::uint32 lastPre = 0, lastPost = 0, lastSc = 0;
     float refinePeak(float approx);
     void updateTrace(const std::vector<float>& magnitudes, Trace&, float dt, float floorDb);
 

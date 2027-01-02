@@ -825,8 +825,8 @@ LoboEQ4AudioProcessorEditor::LoboEQ4AudioProcessorEditor(LoboEQ4AudioProcessor& 
 
     viewRangeDb = float(double(saved.getProperty("curveRange", 12.0)));
     if (viewRangeDb != 6.0f && viewRangeDb != 30.0f) viewRangeDb = 12.0f;
-    specResBox.addItemList({ "Low", "Medium", "Maximum" }, 1);
-    specResBox.setSelectedId(juce::jlimit(1, 3, int(saved.getProperty("anRes", 2))), juce::dontSendNotification);
+    specResBox.addItemList({ "Low", "Medium", "High", "Maximum" }, 1);
+    specResBox.setSelectedId(juce::jlimit(1, 4, int(saved.getProperty("anSize", 3))), juce::dontSendNotification);
     specResBox.onChange = [this] { saveView(); };
     addChildComponent(specResBox);
 
@@ -1031,7 +1031,7 @@ juce::String LoboEQ4AudioProcessorEditor::hintAt(juce::Point<int> pos)
         { &scaleButton,    "Tamaño de la interfaz" },
         { &fullButton,     "Full: pantalla completa" },
         { &autoGainBtn,    "Auto: compensa el volumen que cambia el EQ" },
-        { &specResBox,     "Resolution: detalle del analizador" },
+        { &specResBox,     "Resolution: más alto separa mejor los graves; más bajo responde más rápido" },
         { &specSpeedBox,   "Speed: rapidez con la que cae el analizador" },
         { &specRangeBox,   "Range: escala en dB del analizador y el medidor" },
         { &specTiltSlider, "Tilt: inclinación del analizador por octava" },
@@ -1167,7 +1167,7 @@ void LoboEQ4AudioProcessorEditor::paintAbout(juce::Graphics& g, juce::Rectangle<
 void LoboEQ4AudioProcessorEditor::saveView()
 {
     auto& state = audioProcessor.apvts.state;
-    state.setProperty("anRes", specResBox.getSelectedId(), nullptr);
+    state.setProperty("anSize", specResBox.getSelectedId(), nullptr);
     state.setProperty("anSpeed", specSpeedBox.getSelectedId(), nullptr);
     state.setProperty("anRange", specRangeBox.getSelectedId(), nullptr);
     state.setProperty("anTilt", specTiltSlider.getValue(), nullptr);
@@ -1567,14 +1567,13 @@ void LoboEQ4AudioProcessorEditor::loadPreset(int index)
     repaint();
 }
 
-void LoboEQ4AudioProcessorEditor::spectrumPair(const LoboEQ4AudioProcessor::AnalyzerRing& a, juce::uint32& lastA,
-                                               const LoboEQ4AudioProcessor::AnalyzerRing& b, juce::uint32& lastB)
+// Devuelve false si todavia no llego audio nuevo: el dibujo espera en vez de caer
+bool LoboEQ4AudioProcessorEditor::spectrumPair(const LoboEQ4AudioProcessor::AnalyzerRing& a, const LoboEQ4AudioProcessor::AnalyzerRing& b, Feed& feed)
 {
-    const int order = audioProcessor.getCurrentSampleRate() > 60000.0 ? 14 : 13;
-    const int win = 1 << order, n = win * 4; // relleno de ceros
+    const int win = analyzerWindow(), n = win * 4; // relleno de ceros
     if (anFft == nullptr || anFft->getSize() != n)
     {
-        anFft = std::make_unique<juce::dsp::FFT>(order + 2);
+        anFft = std::make_unique<juce::dsp::FFT>(juce::roundToInt(std::log2(double(n))));
         anWindow.resize(size_t(win));
         for (int i = 0; i < win; ++i)
             anWindow[size_t(i)] = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::twoPi * float(i) / float(win));
@@ -1584,110 +1583,91 @@ void LoboEQ4AudioProcessorEditor::spectrumPair(const LoboEQ4AudioProcessor::Anal
         anMagA.resize(size_t(n / 2 + 1));
         anMagB.resize(size_t(n / 2 + 1));
     }
-    // sin audio nuevo se alimenta silencio y la curva cae
     const auto nowA = a.written.load(), nowB = b.written.load();
-    std::fill(anTime.begin(), anTime.end(), 0.0f);
-    if (nowA != lastA) a.copyLatest(anTime.data(), win);
-    if (nowB != lastB) b.copyLatest(anTime.data() + win, win);
-    const bool quiet = nowA == lastA && nowB == lastB;
-    lastA = nowA;
-    lastB = nowB;
-    if (quiet)
+    const int freshA = int(nowA - feed.lastA), freshB = int(nowB - feed.lastB), fresh = juce::jmax(freshA, freshB);
+    const double nowMs = juce::Time::getMillisecondCounterHiRes();
+    if (fresh <= 0 && nowMs - feed.heardMs < 250.0) return false;
+    feed.lastA = nowA;
+    feed.lastB = nowB;
+    std::fill(anMagA.begin(), anMagA.end(), 0.0f);
+    std::fill(anMagB.begin(), anMagB.end(), 0.0f);
+    if (fresh <= 0) return true; // el audio se detuvo: silencio, la curva cae
+    feed.heardMs = nowMs;
+
+    // ventanas a media distancia entre si desde el cuadro anterior: ningun golpe se queda sin medir
+    const int turns = juce::jlimit(1, 6, (fresh + win / 2 - 1) / (win / 2));
+    for (int t = 0; t < turns; ++t)
     {
-        std::fill(anMagA.begin(), anMagA.end(), 0.0f);
-        std::fill(anMagB.begin(), anMagB.end(), 0.0f);
-        return;
+        const auto back = juce::uint32(t * win / 2);
+        std::fill(anTime.begin(), anTime.end(), 0.0f);
+        if (freshA > 0) a.copyUpTo(nowA - back, anTime.data(), win);
+        if (freshB > 0) b.copyUpTo(nowB - back, anTime.data() + win, win);
+        std::fill(anIn.begin(), anIn.end(), juce::dsp::Complex<float>());
+        for (int i = 0; i < win; ++i)
+            anIn[size_t(i)] = { anTime[size_t(i)] * anWindow[size_t(i)], anTime[size_t(win + i)] * anWindow[size_t(i)] };
+        anFft->perform(anIn.data(), anOut.data(), false);
+        for (int k = 0; k <= n / 2; ++k)
+        {
+            const auto x = anOut[size_t(k)], y = anOut[size_t((n - k) & (n - 1))];
+            const float ar = x.real() + y.real(), ai = x.imag() - y.imag(), br = x.imag() + y.imag(), bi = x.real() - y.real();
+            anMagA[size_t(k)] = juce::jmax(anMagA[size_t(k)], 0.5f * std::sqrt(ar * ar + ai * ai));
+            anMagB[size_t(k)] = juce::jmax(anMagB[size_t(k)], 0.5f * std::sqrt(br * br + bi * bi));
+        }
     }
-    std::fill(anIn.begin(), anIn.end(), juce::dsp::Complex<float>());
-    for (int i = 0; i < win; ++i)
-        anIn[size_t(i)] = { anTime[size_t(i)] * anWindow[size_t(i)], anTime[size_t(win + i)] * anWindow[size_t(i)] };
-    anFft->perform(anIn.data(), anOut.data(), false);
-    for (int k = 0; k <= n / 2; ++k)
-    {
-        const auto x = anOut[size_t(k)], y = anOut[size_t((n - k) & (n - 1))];
-        const float ar = x.real() + y.real(), ai = x.imag() - y.imag(), br = x.imag() + y.imag(), bi = x.real() - y.real();
-        anMagA[size_t(k)] = 0.5f * std::sqrt(ar * ar + ai * ai);
-        anMagB[size_t(k)] = 0.5f * std::sqrt(br * br + bi * bi);
-    }
+    return true;
 }
 
-void LoboEQ4AudioProcessorEditor::updateTrace(const std::vector<float>& anWork, Trace& trace, float dt, float floorDb)
+void LoboEQ4AudioProcessorEditor::updateTrace(const std::vector<float>& mags, Trace& trace, float dt, float floorDb)
 {
     const double sr = audioProcessor.getCurrentSampleRate();
-    const int win = 1 << (sr > 60000.0 ? 14 : 13);
-    const int n = win * 4;
+    const int win = analyzerWindow(), n = win * 4;
     const double scale = 4.0 / double(win);
-
-    const int res = specResBox.getSelectedId();
-    const double oct = res == 1 ? 1.0 / 6.0 : (res == 2 ? 1.0 / 12.0 : 1.0 / 24.0);
-    const double rel = std::pow(2.0, oct * 0.5) - std::pow(2.0, -oct * 0.5);
     const int speed = specSpeedBox.getSelectedId();
     const float fall = (speed == 1 ? 12.0f : (speed == 3 ? 60.0f : 30.0f)) * dt / -floorDb;
-    const float rise = 1.0f - std::exp(-dt / 0.04f);
+    const float rise = 1.0f - std::exp(-dt / 0.012f);
     const float tilt = float(specTiltSlider.getValue());
 
-    if (const std::array<double, 3> key { sr, oct, double(n) }; key != anZoneKey) // pesos fijos por zona
-    {
-        anZoneKey = key;
-        anWeights.clear();
-        for (int i = 0; i < numPoints; ++i)
-        {
-            const double pos = double(pointFreq(i)) * n / sr, half = double(pointFreq(i)) * rel * n / sr;
-            auto& z = anZones[size_t(i)];
-            z.offset = int(anWeights.size());
-            z.first = juce::jmax(0, int(std::ceil(pos - half)));
-            z.count = juce::jmax(0, juce::jmin(n / 2 - 1, int(pos + half)) - z.first + 1);
-            z.weight = 0.0;
-            for (int k = 0; k < z.count; ++k)
-            {
-                const double w = 0.5 + 0.5 * std::cos(juce::MathConstants<double>::pi * (z.first + k - pos) / half);
-                anWeights.push_back(float(w));
-                z.weight += w;
-            }
-        }
-    }
-
-    Trace target {};
+    // 1) el pico de cada punto, sin promediar: un tono marca su nivel real en cualquier frecuencia
+    Trace peak {};
+    const double half = 0.5 * std::log(double(maxFreq) / 10.0) / double(numPoints - 1); // media separacion entre puntos
     for (int i = 0; i < numPoints; ++i)
     {
-        const float f = pointFreq(i);
-        if (double(f) > sr * 0.5) // por encima de Nyquist no hay audio
-        {
-            target[size_t(i)] = i > 0 ? target[size_t(i - 1)] : traceFloor(floorDb);
-            continue;
-        }
-        const double pos = double(f) * n / sr; // centro en bins
-        const double half = double(f) * rel * n / sr;
+        const double pos = double(pointFreq(i)) * n / sr;
+        if (pos > n * 0.5) break; // por encima de Nyquist no hay audio
         // cubica (Catmull-Rom): curva redonda en graves, donde hay pocos bins
         const double x = juce::jlimit(1.0, double(n / 2) - 3.0, pos);
         const int k0 = int(x);
         const double t = x - k0;
-        const double p0 = anWork[size_t(k0 - 1)], p1 = anWork[size_t(k0)], p2 = anWork[size_t(k0 + 1)], p3 = anWork[size_t(k0 + 2)];
-        double peak = juce::jmax(0.0, 0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
-                                             + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t * t * t));
-        if (half > 2.0) // en agudos: media ponderada que resalta picos sin crear mesetas
-        {
-            const auto& zone = anZones[size_t(i)];
-            const float* wk = anWeights.data() + zone.offset;
-            const float* m = anWork.data() + zone.first;
-            float sum = 0.0f;
-            for (int k = 0; k < zone.count; ++k)
-            {
-                const float a2 = m[k] * m[k];
-                sum += wk[k] * a2 * a2;
-            }
-            const double acc = sum, weight = zone.weight;
-            const double wide = std::sqrt(std::sqrt(acc / juce::jmax(1.0e-9, weight)));
-            const double mix = juce::jlimit(0.0, 1.0, (half - 2.0) / 6.0);
-            peak += (wide - peak) * mix;
-        }
-        const float db = float(20.0 * std::log10(peak * scale + 1.0e-12)) + tilt * std::log2(f / 1000.0f);
-        target[size_t(i)] = (db - floorDb) / -floorDb;
+        const double p0 = mags[size_t(k0 - 1)], p1 = mags[size_t(k0)], p2 = mags[size_t(k0 + 1)], p3 = mags[size_t(k0 + 2)];
+        double top = juce::jmax(0.0, 0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
+                                            + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t * t * t));
+        const int from = int(std::ceil(pos * (1.0 - half))), to = juce::jmin(n / 2, int(pos * (1.0 + half)));
+        for (int k = from; k <= to; ++k) top = juce::jmax(top, double(mags[size_t(k)]));
+        peak[size_t(i)] = float(top);
+    }
+
+    // 2) cada pico redondea a sus vecinos hacia abajo (6 dB a un 2.7 %), sin perder altura
+    static const std::array<float, 6> reach = []
+    {
+        std::array<float, 6> w {};
+        const double step = std::log(double(maxFreq) / 10.0) / double(numPoints - 1);
+        for (size_t j = 0; j < w.size(); ++j) w[j] = float(std::pow(10.0, -0.3 * std::pow(double(j) * step / 0.027, 2.0)));
+        return w;
+    }();
+    Trace level {};
+    for (int i = 0; i < numPoints; ++i)
+    {
+        float top = peak[size_t(i)];
+        for (int j = 1; j < int(reach.size()); ++j)
+            top = juce::jmax(top, reach[size_t(j)] * juce::jmax(peak[size_t(juce::jmax(0, i - j))], peak[size_t(juce::jmin(numPoints - 1, i + j))]));
+        const float db = float(20.0 * std::log10(double(top) * scale + 1.0e-12)) + tilt * std::log2(pointFreq(i) / 1000.0f);
+        level[size_t(i)] = juce::jlimit(traceFloor(floorDb), 1.0f, (db - floorDb) / -floorDb);
     }
     for (int i = 0; i < numPoints; ++i)
     {
-        const float t = juce::jlimit(traceFloor(floorDb), 1.0f, 0.25f * target[size_t(juce::jmax(0, i - 1))] + 0.5f * target[size_t(i)]
-                                                 + 0.25f * target[size_t(juce::jmin(numPoints - 1, i + 1))]);
+        // linea suave entre puntos; las cimas se quedan donde estan
+        const float l = level[size_t(juce::jmax(0, i - 1))], c = level[size_t(i)], r = level[size_t(juce::jmin(numPoints - 1, i + 1))];
+        const float t = c >= l && c >= r ? c : 0.25f * l + 0.5f * c + 0.25f * r;
         float& v = trace[size_t(i)];
         v = t > v ? v + (t - v) * rise : juce::jmax(t, v - fall);
     }
@@ -1824,16 +1804,24 @@ void LoboEQ4AudioProcessorEditor::runFrame()
         }
     }
     const float floorDb = analyzerFloor();
-    spectrumPair(audioProcessor.preRing, lastPre, audioProcessor.postRing, lastPost);
-    if (nowMs >= viewReadyMs)
+    mainFeed.dt += dt;
+    if (spectrumPair(audioProcessor.preRing, audioProcessor.postRing, mainFeed))
     {
-        updateTrace(anMagA, preScopeData, dt, floorDb);
-        updateTrace(anMagB, scopeData,    dt, floorDb);
+        if (nowMs >= viewReadyMs)
+        {
+            updateTrace(anMagA, preScopeData, mainFeed.dt, floorDb);
+            updateTrace(anMagB, scopeData,    mainFeed.dt, floorDb);
+        }
+        mainFeed.dt = 0.0f;
     }
     if (specSC) // solo se calcula cuando se ve
     {
-        spectrumPair(audioProcessor.scRing, lastSc, audioProcessor.scRing, lastSc);
-        updateTrace(anMagA, scScopeData, dt, floorDb);
+        scFeed.dt += dt;
+        if (spectrumPair(audioProcessor.scRing, audioProcessor.scRing, scFeed))
+        {
+            updateTrace(anMagA, scScopeData, scFeed.dt, floorDb);
+            scFeed.dt = 0.0f;
+        }
     }
     else
         scScopeData.fill(traceFloor(floorDb));

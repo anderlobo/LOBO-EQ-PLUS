@@ -1159,13 +1159,6 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
     bool isStereo = mainBus.getNumChannels() > 1;
     mono = !isStereo;
 
-    const auto* preL = mainBus.getReadPointer(0);
-    const auto* preR = isStereo ? mainBus.getReadPointer(1) : preL;
-    for (int i = 0; i < totalSamples; ++i)
-    {
-        preRing.push(channelView(viewPlace.load(std::memory_order_relaxed), preL[i], preR[i]));
-    }
-
     const int ringStart = ringPos;
     for (int i = 0; i < totalSamples; ++i)
     {
@@ -1183,14 +1176,8 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         if (scBus.getNumChannels() > 0 && scBus.getNumSamples() > 0)
         {
             scPtr = &scBus;
-            const auto* scL = scBus.getReadPointer(0);
-            const auto* scR = scBus.getNumChannels() > 1 ? scBus.getReadPointer(1) : scL;
             scPeak.store(juce::jmax(scPeak.load(), scBus.getMagnitude(0, scBus.getNumSamples())));
-            for (int i = 0; i < scBus.getNumSamples(); ++i)
-            {
-                scRing.push((scL[i] + scR[i]) * 0.5f);
         }
-    }
     }
 
     if (scPtr != nullptr) // cada banda oye su propia parte del sidechain
@@ -1415,7 +1402,11 @@ void LoboEQ4AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
     const int view = viewPlace.load(std::memory_order_relaxed), postView = view == 2 && soloMix > 0.5f && soloPlace == 2 ? 0 : view;
     for (int i = 0; i < totalSamples; ++i)
     {
+        // Pre y sidechain, con la misma latencia que la salida: los tres dibujos son el mismo instante de la cancion
+        const size_t at = size_t((ringStart + i + ringSize - baseLat) & (ringSize - 1));
+        preRing.push(channelView(view, dryRing[0][at], dryRing[1][at]));
         postRing.push(channelView(postView, chL[i], chR[i]));
+        if (scPtr != nullptr) scRing.push(0.5f * (specSide[0][i] + specSide[1][i]));
     }
     publishSpectrum(chL, chR, totalSamples);
 }

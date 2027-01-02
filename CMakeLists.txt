@@ -32,10 +32,11 @@ juce_add_plugin(LoboEQ4
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE
     COPY_PLUGIN_AFTER_BUILD FALSE
+    # Estos dos codigos son la identidad del plugin para el DAW: no cambiarlos o se pierden los proyectos guardados
     PLUGIN_MANUFACTURER_CODE Lobo
     PLUGIN_CODE Leq4
     FORMATS VST3 Standalone
-    PRODUCT_NAME "LOBO EQ4"
+    PRODUCT_NAME "LOBO EQ+"
 )
 
 target_sources(LoboEQ4
